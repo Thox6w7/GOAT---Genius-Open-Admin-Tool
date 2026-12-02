@@ -5,43 +5,26 @@
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-emerald)
 
-> **« Projet amateur visant à faciliter l'administration de serveurs de jeux et à la rendre accessible. »**
+> **« Projet amateur visant à faciliter l'administration de serveurs Minecraft et à la rendre accessible. »**
 
 GOAT est un panel local sous Windows pour déployer, administrer et superviser des
-serveurs de jeux. Pas d'abonnement, pas de compte à créer, pas de télémétrie :
-une interface web, un mot de passe, et toutes vos instances au même endroit.
-
-Le projet est **multi-jeux**. L'interface, la sécurité, le dashboard et la Python
-Toolbox sont communs ; chaque jeu possède ensuite son propre onglet et son module
-d'installation.
+serveurs **Minecraft Java Edition**. Pas d'abonnement, pas de compte à créer, pas de
+télémétrie : une interface web, un mot de passe, et toutes vos instances au même endroit.
 
 ---
 
-## 🎮 Jeux pris en charge
+## 🚀 Fonctionnalités
 
-| Jeu | Versions / chargeurs | Déploiement | Suivi |
-| --- | --- | --- | --- |
-| **Minecraft Java** | Vanilla, Forge, NeoForge, Sponge | Téléchargement des versions officielles | CPU/RAM JVM, RCON, logs |
-| **ARK: Survival Evolved** | Serveur SE (SteamCMD `376030`) | SteamCMD, 12 maps officielles | CPU/RAM, RCON, `ShooterGame.log` |
-
-L'architecture sépare la logique par jeu (`mc_installer.py`, `ark_installer.py`) :
-ajouter un nouveau jeu consiste à brancher un module et son onglet, sans toucher au
-reste du panel.
-
----
-
-## 🚀 Fonctionnalités communes
-
-- **Un panel, plusieurs jeux :** Minecraft et ARK sont gérés depuis la même interface,
-  avec la même page d'accueil, le même mot de passe et les mêmes mécanismes de
-  démarrage, d'arrêt, de console et de suppression.
-- **Déploiement automatisé :** téléchargement des versions et des chargeurs, validation
-  de l'EULA pour Minecraft, installation ARK via SteamCMD.
+- **Déploiement automatisé :** téléchargement des versions et chargeurs officiels
+  (**Vanilla, Forge, NeoForge, Sponge**), validation de l'EULA et génération de
+  `server.properties`.
 - **Import de serveurs existants :** un dossier déjà installé sur le disque peut être
   repris sans réinstallation (chemin absolu).
-- **Console temps réel :** logs diffusés par WebSocket et commandes RCON interactives
-  pour les deux jeux.
-- **Supervision :** métriques CPU/RAM de la machine et des processus de jeu, avec
+- **Console temps réel :** logs JVM diffusés par WebSocket et commandes RCON
+  interactives.
+- **Éditeur `server.properties` :** édition avec recherche intégrée et synchronisation
+  automatique des ports et du mot de passe RCON.
+- **Supervision :** métriques CPU/RAM de la machine et des processus JVM, avec
   graphiques dynamiques.
 - **Python Toolbox :** exécution de scripts maison, sauvegardes de mondes, inventaire
   de dossiers, le tout depuis le navigateur.
@@ -130,62 +113,11 @@ L'onglet **Minecraft** (`/minecraft.html`) gère les serveurs Java, moddés ou n
 
 ---
 
-## 🦖 ARK: Survival Evolved
-
-L'onglet **ARK** (`/ark.html`) gère **ARK: Survival Evolved** (SE), via SteamCMD ou par
-import d'une installation déjà présente sur le disque. Les cartes ne sont pas stockées
-dans le dépôt : elles sont téléchargées avec l'app serveur Steam `376030`.
-
-- **Création :** `POST /api/ark/servers/create` valide le nom, la version, la map et les
-  ports (champs vides = attribution automatique), puis lance SteamCMD en arrière-plan
-  (`+login anonymous +app_update 376030 validate`). L'avancement se suit avec
-  `GET /api/ark/install/status?job_id=...` et s'écrit dans
-  `logs/ark-server-<job>.log`.
-- **Maps officielles :** The Island, Scorched Earth, The Center, Ragnarok, Aberration,
-  Extinction, Valguero, Crystal Isles, Genesis: Part 1, Genesis: Part 2, Lost Island et
-  Fjordur.
-- **Versions :** deux choix à la création.
-  - **Pré-Aquatica (358.24)** — sélectionnée par défaut et mise en avant : elle utilise
-    la branche SteamCMD `-beta preaquatica` et reste compatible avec la majorité des
-    mods existants. Recommandée pour jouer avec des mods ; les joueurs doivent aussi
-    sélectionner la branche « preaquatica » dans Steam.
-  - **Dernière version (Aquatica)** — branche publique. L'update Aquatica a changé le
-    chargement des assets : de nombreux mods doivent être recuits ou ne fonctionnent
-    plus. À réserver aux serveurs sans mods.
-- **SteamCMD :** `GET /api/ark/catalog` renvoie l'édition, les versions, les maps
-  disponibles et l'état de SteamCMD. `POST /api/ark/steamcmd/install` le télécharge dans
-  `tools/steamcmd/` (ignoré par git) si `steamcmd.exe` n'est pas déjà dans le `PATH`.
-- **Pendant l'installation :** le dossier porte un marqueur `.goat-installing` et reste
-  masqué dans la liste. À la fin, le serveur apparaît avec `GameUserSettings.ini` déjà
-  écrit (session, ports, RCON, mot de passe admin, nombre de joueurs).
-- **Import :** indique le dossier racine du serveur (celui qui contient `ShooterGame`,
-  un lanceur `.bat` ou `ShooterGame/Binaries/Win64/ShooterGameServer.exe`).
-- **Lancement :** priorité au premier `.bat` trouvé (`start_ark.bat`, `ark.bat`,
-  `goat_ark.bat`, `run.bat`, `start.bat`, `launch.bat`, ou tout `.bat` contenant
-  `ShooterGameServer`). À défaut, l'exécutable est lancé avec les arguments URL
-  (`?listen?SessionName=...?Port=...`) et `-server -log -NoBattlEye`.
-- **Détection du processus :** par chemin de l'exécutable ARK dans le dossier du serveur
-  (le cwd d'ARK est souvent `ShooterGame/Binaries/Win64`).
-- **Logs :** `ShooterGame/Saved/Logs/ShooterGame.log` (repli sur
-  `ShooterGameBackup.log`), diffusés dans la console du panel.
-- **RCON :** active `RCONEnabled=True` et `RCONPort=<port>` dans le lanceur ARK, et
-  utilise le même mot de passe que dans l'onglet ARK. L'arrêt propre envoie
-  `SaveWorld` puis `DoExit` ; l'arrêt d'urgence fait de même puis tue le process si RCON
-  est injoignable.
-- **Découverte automatique :** un dossier ARK placé dans `servers/` est détecté au
-  chargement (map `TheIsland`, ports 7777/27015/27020 par défaut).
-- **Suppression :** comme pour Minecraft, les fichiers ne sont effacés que si le dossier
-  se trouve dans `servers/`. Un dossier ARK importé ailleurs est seulement retiré du
-  panel.
-
----
-
 ## 📊 Dashboard
 
 Le **Dashboard** (`/dashboard.html`) affiche en temps réel l'utilisation CPU et la
-mémoire de la machine hôte, avec des graphiques dynamiques alimentés par le WebSocket
-`/ws/telemetry`. Les onglets de jeu ajoutent les métriques de leur processus (CPU/RAM
-de la JVM Minecraft, CPU/RAM du serveur ARK) et l'état du serveur sélectionné.
+mémoire de la machine hôte ainsi que des serveurs Minecraft (globalement ou par instance),
+avec des graphiques dynamiques alimentés par le WebSocket `/ws/telemetry`.
 
 ---
 
@@ -234,9 +166,8 @@ dossier `world/` d'un serveur connu conserve le nom de ce serveur dans l'archive
 - Session sans état : cookie `HttpOnly` signé HMAC-SHA256, valable 7 jours.
 - Limitation des tentatives de connexion (10 essais / 5 minutes / IP).
 - Vérification d'origine sur les requêtes mutantes et les WebSockets (anti-CSRF).
-- Les mots de passe RCON et admin ne sont jamais renvoyés par l'API :
-  `GET /api/mc/servers` et `GET /api/ark/servers` les occultent (seuls
-  `has_rcon_pass` et `has_admin_pass` sont exposés).
+- Les mots de passe RCON ne sont jamais renvoyés par l'API :
+  `GET /api/mc/servers` les occulte (seul `has_rcon_pass` est exposé).
 - Suppression disque limitée au dossier `servers/` : un serveur importé ailleurs est
   retiré du panel mais ses fichiers ne sont jamais effacés.
 - `servers.json` est écrit de façon atomique (fichier temporaire + `os.replace`).
@@ -270,7 +201,6 @@ touchée.
 | `main.py` | API FastAPI, WebSockets, authentification, gestion des instances |
 | `security.py` | Hachage du mot de passe et sessions signées |
 | `mc_installer.py` | Téléchargement et installation Minecraft (Vanilla/Forge/NeoForge/Sponge) |
-| `ark_installer.py` | Catalogue ARK SE, versions, SteamCMD, jobs d'installation |
 | `config.py` | Hôte, port et chemins |
 | `public/` | Interface web (HTML + Tailwind) |
 | `scripts/` | Scripts de la Python Toolbox |

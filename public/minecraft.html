@@ -52,10 +52,6 @@
             <i class="fa-solid fa-cube text-emerald-400"></i>
             <span>MINECRAFT</span>
         </a>
-        <a href="/ark.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-            <i class="fa-solid fa-dragon text-amber-400"></i>
-            <span>ARK</span>
-        </a>
         <a href="/dashboard.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
             <i class="fa-solid fa-chart-line"></i>
             <span>DASHBOARD METRICS</span>
@@ -348,7 +344,7 @@
 
                 <div>
                     <label class="block text-slate-400 mb-1">Chemin absolu du dossier du serveur :</label>
-                    <input id="import-srv-dir" required type="text" placeholder="Ex: C:\Users\slong\Desktop\ServeurMC" class="w-full bg-[#060911] border border-slate-800 text-slate-200 px-3 py-2 rounded focus:outline-none focus:border-cyan-500">
+                    <input id="import-srv-dir" required type="text" placeholder="Ex: C:\Serveurs\MonServeurMC" class="w-full bg-[#060911] border border-slate-800 text-slate-200 px-3 py-2 rounded focus:outline-none focus:border-cyan-500">
                     <span class="text-[10px] text-slate-500">Le dossier doit contenir run.bat ou un fichier server.jar</span>
                 </div>
 
@@ -385,6 +381,36 @@
         </div>
     </div>
 
+    <!-- MODALE : SUPPRIMER UN SERVEUR -->
+    <div id="delete-server-modal" class="fixed inset-0 bg-black/75 backdrop-blur-sm hidden items-center justify-center z-50 p-4">
+        <div class="bg-[#0f172a] border border-red-900/50 rounded-lg max-w-lg w-full p-6 shadow-2xl font-mono text-xs space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div class="flex items-center space-x-2 text-sm font-bold text-red-400">
+                    <i class="fa-solid fa-trash-can"></i>
+                    <span>SUPPRIMER LE SERVEUR</span>
+                </div>
+                <button onclick="closeDeleteServerModal()" class="text-slate-500 hover:text-slate-300">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+            <p class="text-slate-300 leading-relaxed">
+                Choisis comment retirer <strong id="delete-modal-name" class="text-slate-100">--</strong> :
+            </p>
+            <div class="bg-[#060911] border border-slate-800 rounded p-3 text-[11px] text-slate-400 break-all">
+                Dossier : <span id="delete-modal-dir" class="text-slate-300">--</span>
+            </div>
+            <div class="flex flex-col sm:flex-row justify-end gap-2 pt-2 border-t border-slate-800">
+                <button type="button" onclick="closeDeleteServerModal()" class="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded">Annuler</button>
+                <button type="button" onclick="executeDeleteActiveServer(false)" class="px-4 py-2 bg-amber-900/70 hover:bg-amber-800 text-amber-200 border border-amber-700/60 font-bold rounded">
+                    Retirer du panel uniquement
+                </button>
+                <button type="button" onclick="executeDeleteActiveServer(true)" class="px-4 py-2 bg-red-700 hover:bg-red-600 text-white font-bold rounded">
+                    Supprimer du disque
+                </button>
+            </div>
+        </div>
+    </div>
+
     <script>
         // Toute session expirée renvoie vers l'écran de connexion.
         const _goatFetch = window.fetch.bind(window);
@@ -400,6 +426,7 @@
         let activeServerId = localStorage.getItem('goat_active_server') || null;
         let logsWs = null;
         let telemWs = null;
+        let versionsRequestSeq = 0;
 
         let searchMatches = [];
         let currentMatchIndex = -1;
@@ -409,30 +436,50 @@
             window.location.replace('/login.html');
         }
 
-        async function loadServers() {
+        async function loadServers(reconnect = true) {
             try {
                 const res = await fetch('/api/mc/servers');
+                if (!res.ok) return;
                 serversList = await res.json();
-                
+
                 if (!serversList.some(s => s.id === activeServerId)) {
                     activeServerId = serversList.length > 0 ? serversList[0].id : null;
                 }
 
                 if (activeServerId) {
                     localStorage.setItem('goat_active_server', activeServerId);
+                } else {
+                    localStorage.removeItem('goat_active_server');
                 }
 
                 renderServerTabs();
                 renderActiveServerInfo();
-                if (activeServerId) {
-                    connectLogsWs(activeServerId);
-                } else {
-                    document.getElementById('console-output').innerHTML = '<div class="text-slate-600">Aucun serveur configuré. Cliquez sur « Créer » ou « Importer ».</div>';
+                if (reconnect) {
+                    if (activeServerId) {
+                        connectLogsWs(activeServerId);
+                    } else {
+                        closeLogsWs();
+                        document.getElementById('console-output').innerHTML = '<div class="text-slate-600">Aucun serveur configuré. Cliquez sur « Créer » ou « Importer ».</div>';
+                    }
+                    connectTelemetryWs();
                 }
-                connectTelemetryWs();
             } catch (err) {
                 console.error("Erreur chargement serveurs:", err);
             }
+        }
+
+        function updateStatusBadge(status) {
+            const el = document.getElementById('current-server-status');
+            if (!el) return;
+            const norm = (status || 'ready').toLowerCase();
+            el.textContent = norm.toUpperCase();
+            el.className = `px-2.5 py-1 rounded border font-bold ${
+                norm === 'online'
+                ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
+                : (norm === 'missing'
+                    ? 'bg-red-950/60 border-red-800/60 text-red-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-300')
+            }`;
         }
 
         function renderServerTabs() {
@@ -442,12 +489,13 @@
             serversList.forEach(srv => {
                 const isActive = srv.id === activeServerId;
                 const btn = document.createElement('button');
+                btn.dataset.serverId = srv.id;
                 btn.className = `px-3.5 py-1.5 rounded font-mono text-xs flex items-center space-x-2 border transition-all ${
-                    isActive 
-                    ? 'bg-slate-800 border-emerald-500/60 text-emerald-400 font-bold shadow-md' 
+                    isActive
+                    ? 'bg-slate-800 border-emerald-500/60 text-emerald-400 font-bold shadow-md'
                     : 'bg-[#0f172a] border-slate-800 text-slate-400 hover:text-slate-200'
                 }`;
-                btn.innerHTML = `<span class="h-2 w-2 rounded-full ${srv.status === 'online' ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'}"></span>`;
+                btn.innerHTML = `<span class="server-tab-dot h-2 w-2 rounded-full ${srv.status === 'online' ? 'bg-emerald-400 animate-pulse' : (srv.status === 'missing' ? 'bg-red-500' : 'bg-slate-500')}"></span>`;
                 const label = document.createElement('span');
                 label.textContent = srv.name;
                 btn.appendChild(label);
@@ -472,7 +520,7 @@
                 document.getElementById('current-server-port').textContent = "--";
                 document.getElementById('current-server-endpoint').textContent = "--:--";
                 document.getElementById('current-server-folder').textContent = "--";
-                document.getElementById('current-server-status').textContent = "AUCUN";
+                updateStatusBadge("aucun");
                 return;
             }
 
@@ -481,13 +529,24 @@
             document.getElementById('current-server-port').textContent = current.server_port || 25565;
             document.getElementById('current-server-endpoint').textContent = `${current.rcon_host}:${current.rcon_port}`;
             document.getElementById('current-server-folder').textContent = current.server_dir || './';
-            document.getElementById('current-server-status').textContent = (current.status || 'READY').toUpperCase();
-            
+            updateStatusBadge(current.status || 'ready');
+
             const ramSelect = document.getElementById('server-ram-select');
             if (ramSelect) {
-                ramSelect.value = current.ram_max || "4G";
+                const desired = current.ram_max || "4G";
+                if (!Array.from(ramSelect.options).some(opt => opt.value === desired)) {
+                    const customOpt = document.createElement('option');
+                    customOpt.value = desired;
+                    customOpt.textContent = desired;
+                    ramSelect.appendChild(customOpt);
+                }
+                ramSelect.value = desired;
             }
         }
+
+        setInterval(() => {
+            if (!document.hidden) loadServers(false);
+        }, 10000);
 
         async function applyServerRamChange() {
             if (!activeServerId) return;
@@ -502,7 +561,7 @@
                 const data = await res.json();
                 if (data.status === 'ok') {
                     alert(`${data.message}\nNote : Si le serveur tourne déjà, redémarrez-le pour appliquer la nouvelle RAM.`);
-                    await loadServers();
+                    await loadServers(false);
                 } else {
                     alert(data.message || "Erreur de mise à jour");
                 }
@@ -527,7 +586,7 @@
             textarea.value = "Chargement en cours...";
 
             try {
-                const res = await fetch(`/api/mc/properties?server_id=${activeServerId}`);
+                const res = await fetch(`/api/mc/properties?server_id=${encodeURIComponent(activeServerId)}`);
                 const data = await res.json();
                 if (data.status === 'ok') {
                     textarea.value = data.content;
@@ -553,6 +612,9 @@
                 });
                 const data = await res.json();
                 alert(data.message || (data.status === 'ok' ? 'Sauvegardé !' : 'Erreur'));
+                if (data.status === 'ok') {
+                    await loadServers(false);
+                }
             } catch (err) {
                 alert(`Erreur lors de la sauvegarde : ${err.message}`);
             }
@@ -645,6 +707,7 @@
                 const data = await res.json();
 
                 if (data.status === 'ok') {
+                    e.target.reset();
                     closeImportServerModal();
                     activeServerId = data.server.id;
                     localStorage.setItem('goat_active_server', activeServerId);
@@ -658,84 +721,123 @@
             }
         }
 
-        async function confirmDeleteActiveServer() {
+        function confirmDeleteActiveServer() {
             if (!activeServerId) return alert("Aucun serveur sélectionné !");
             const current = serversList.find(s => s.id === activeServerId);
             if (!current) return;
 
-            const deleteFiles = confirm(
-                `Supprimer le serveur [${current.name}] :\n\n` +
-                `• Cliquez sur OK pour SUPPRIMER LE DOSSIER ET LES FICHIERS DU DISQUE.\n` +
-                `• Cliquez sur Annuler pour le retirer seulement de l'affichage du panel.`
-            );
+            document.getElementById('delete-modal-name').textContent = current.name;
+            document.getElementById('delete-modal-dir').textContent = current.server_dir || '--';
+            const modal = document.getElementById('delete-server-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeDeleteServerModal() {
+            const modal = document.getElementById('delete-server-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        async function executeDeleteActiveServer(deleteFiles) {
+            if (!activeServerId) return;
+            const current = serversList.find(s => s.id === activeServerId);
+            if (!current) return;
 
             if (deleteFiles) {
-                if (!confirm(`ATTENTION CONFIRMATION FINALE :\nLe dossier :\n${current.server_dir}\nva être complètement détruit. Continuer ?`)) {
+                if (!confirm(`ATTENTION CONFIRMATION FINALE :\nLe dossier :\n${current.server_dir}\nva être définitivement détruit (uniquement s'il se trouve dans servers/).\n\nContinuer ?`)) {
                     return;
                 }
             }
 
+            closeDeleteServerModal();
             try {
-                const res = await fetch(`/api/mc/servers/${activeServerId}?delete_files=${deleteFiles}`, {
+                const res = await fetch(`/api/mc/servers/${encodeURIComponent(activeServerId)}?delete_files=${deleteFiles}`, {
                     method: 'DELETE'
                 });
                 const data = await res.json();
                 alert(data.message || "Opération effectuée.");
-                activeServerId = null;
-                localStorage.removeItem('goat_active_server');
-                await loadServers();
+                if (data.status === 'ok') {
+                    activeServerId = null;
+                    localStorage.removeItem('goat_active_server');
+                    await loadServers();
+                }
             } catch (err) {
                 alert(`Erreur suppression : ${err.message}`);
             }
         }
 
-        function connectLogsWs(serverId) {
+        function closeLogsWs() {
             if (logsWs) {
+                logsWs.onopen = null;
+                logsWs.onmessage = null;
+                logsWs.onclose = null;
                 logsWs.close();
+                logsWs = null;
             }
+        }
+
+        function connectLogsWs(serverId) {
+            closeLogsWs();
+
+            const consoleBox = document.getElementById('console-output');
+            consoleBox.innerHTML = '<div class="text-slate-600">[GOAT] Connexion à la console en direct...</div>';
 
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-            logsWs = new WebSocket(`${wsProtocol}//${window.location.host}/ws/logs?server_id=${serverId}`);
+            const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/logs?server_id=${encodeURIComponent(serverId)}`);
+            logsWs = socket;
             const logStatus = document.getElementById('log-status');
 
             logStatus.textContent = "CONNEXION...";
             logStatus.className = "text-amber-400";
 
-            logsWs.onopen = () => {
+            socket.onopen = () => {
+                if (logsWs !== socket) return;
                 logStatus.textContent = "EN DIRECT";
                 logStatus.className = "text-emerald-400 font-bold";
             };
 
-            logsWs.onmessage = (event) => {
-                const data = JSON.parse(event.data);
-                if (data.line) {
-                    appendConsoleLine(data.line);
-                }
+            socket.onmessage = (event) => {
+                if (logsWs !== socket) return;
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.line) {
+                        appendConsoleLine(data.line);
+                    }
+                } catch (e) {}
             };
 
-            logsWs.onclose = () => {
+            socket.onclose = (event) => {
+                if (logsWs !== socket) return;
+                if (event.code === 1008) {
+                    window.location.replace('/login.html?next=' + encodeURIComponent(window.location.pathname));
+                    return;
+                }
                 logStatus.textContent = "DÉCONNECTÉ";
                 logStatus.className = "text-red-400";
             };
         }
 
-        function appendConsoleLine(line, isCommand = false) {
+        function appendConsoleLine(line, isCommand = false, isError = false) {
             const consoleBox = document.getElementById('console-output');
             const el = document.createElement('div');
+            const text = String(line || '');
 
-            if (isCommand) {
-                el.className = "text-cyan-400 font-bold";
-            } else if (line.includes('WARN')) {
-                el.className = "text-amber-400";
-            } else if (line.includes('ERROR') || line.includes('Exception') || line.includes('FATAL')) {
+            if (isError) {
                 el.className = "text-red-400 font-bold";
-            } else if (line.includes('INFO')) {
+            } else if (isCommand) {
+                el.className = "text-cyan-400 font-bold";
+            } else if (text.includes('WARN')) {
+                el.className = "text-amber-400";
+            } else if (text.includes('ERROR') || text.includes('Exception') || text.includes('FATAL')) {
+                el.className = "text-red-400 font-bold";
+            } else if (text.includes('INFO')) {
                 el.className = "text-slate-300";
             } else {
                 el.className = "text-slate-400";
             }
 
-            el.textContent = line;
+            el.textContent = text;
             consoleBox.appendChild(el);
             consoleBox.scrollTop = consoleBox.scrollHeight;
         }
@@ -746,58 +848,76 @@
 
             appendConsoleLine(`> Ordre de démarrage envoyé pour ${activeServerId}...`, true);
 
-            const res = await fetch('/api/mc/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    server_id: activeServerId,
-                    server_dir: current ? (current.server_dir || '') : ''
-                })
-            });
-            const data = await res.json();
-            appendConsoleLine(data.message, data.status !== 'ok');
-            loadServers();
+            try {
+                const res = await fetch('/api/mc/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        server_id: activeServerId,
+                        server_dir: current ? (current.server_dir || '') : ''
+                    })
+                });
+                const data = await res.json();
+                appendConsoleLine(data.message || 'Réponse reçue.', false, data.status !== 'ok');
+                loadServers(false);
+            } catch (err) {
+                appendConsoleLine(`[GOAT] Erreur réseau : ${err.message}`, false, true);
+            }
         }
 
         async function stopActiveServer() {
             if (!activeServerId) return;
-            if (confirm("Arrêter proprement le serveur via /stop ?")) {
-                appendConsoleLine(`> /stop`, true);
-                const res = await fetch('/api/mc/stop', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ server_id: activeServerId })
-                });
-                const data = await res.json();
-                appendConsoleLine(data.response || data.message);
-                loadServers();
+            if (confirm("Arrêter proprement le serveur via /save-all + /stop ?")) {
+                appendConsoleLine(`> /save-all & /stop`, true);
+                try {
+                    const res = await fetch('/api/mc/stop', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ server_id: activeServerId })
+                    });
+                    const data = await res.json();
+                    appendConsoleLine(data.response || data.message, false, data.status !== 'ok');
+                    if (data.hint) appendConsoleLine(data.hint);
+                    loadServers(false);
+                } catch (err) {
+                    appendConsoleLine(`[GOAT] Erreur réseau : ${err.message}`, false, true);
+                }
             }
         }
 
         async function changeDifficulty(diff) {
             if (!activeServerId || !diff) return;
             appendConsoleLine(`> /difficulty ${diff}`, true);
-            const res = await fetch('/api/mc/difficulty', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ server_id: activeServerId, difficulty: diff })
-            });
-            const data = await res.json();
-            appendConsoleLine(data.response || data.message);
-            document.getElementById('diff-selector').value = "";
+            try {
+                const res = await fetch('/api/mc/difficulty', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ server_id: activeServerId, difficulty: diff })
+                });
+                const data = await res.json();
+                appendConsoleLine(data.response || data.message, false, data.status !== 'ok');
+            } catch (err) {
+                appendConsoleLine(`[GOAT] Erreur réseau : ${err.message}`, false, true);
+            } finally {
+                document.getElementById('diff-selector').value = "";
+            }
         }
 
         async function sendRcon(cmd) {
             if (!activeServerId) return alert("Aucun serveur actif !");
             appendConsoleLine(`> ${cmd}`, true);
 
-            const req = await fetch('/api/mc/command', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ server_id: activeServerId, command: cmd })
-            });
-            const res = await req.json();
-            appendConsoleLine(res.response || res.message);
+            try {
+                const req = await fetch('/api/mc/command', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ server_id: activeServerId, command: cmd })
+                });
+                const res = await req.json();
+                appendConsoleLine(res.response || res.message, false, res.status !== 'ok');
+            } catch (err) {
+                appendConsoleLine(`[GOAT] Erreur réseau : ${err.message}`, false, true);
+            }
         }
 
         function handleConsoleSubmit(e) {
@@ -813,33 +933,45 @@
             if (!activeServerId) return;
             if (confirm(`ARRÊT D'URGENCE POUR LE SERVEUR [${activeServerId}] ?`)) {
                 appendConsoleLine(`> [PANIC STOP]`, true);
-                const req = await fetch('/api/mc/panic', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ server_id: activeServerId })
-                });
-                const res = await req.json();
-                alert(res.response || res.message);
-                loadServers();
+                try {
+                    const req = await fetch('/api/mc/panic', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ server_id: activeServerId })
+                    });
+                    const res = await req.json();
+                    alert(res.response || res.message);
+                    loadServers(false);
+                } catch (err) {
+                    alert(`Erreur réseau : ${err.message}`);
+                }
             }
         }
 
         async function fetchVersionsForLoader(loader) {
             const select = document.getElementById('install-srv-version');
+            const reqId = ++versionsRequestSeq;
             select.innerHTML = '<option value="">Chargement des versions...</option>';
 
             try {
-                const res = await fetch(`/api/mc/remote-versions?loader=${loader}`);
+                const res = await fetch(`/api/mc/remote-versions?loader=${encodeURIComponent(loader)}`);
                 const data = await res.json();
+                if (reqId !== versionsRequestSeq) return;
                 select.innerHTML = '';
 
-                data.versions.forEach(v => {
+                const versions = Array.isArray(data.versions) ? data.versions : [];
+                if (!versions.length) {
+                    select.innerHTML = '<option value="">Aucune version disponible</option>';
+                    return;
+                }
+                versions.forEach(v => {
                     const opt = document.createElement('option');
                     opt.value = v;
                     opt.textContent = v;
                     select.appendChild(opt);
                 });
             } catch (err) {
+                if (reqId !== versionsRequestSeq) return;
                 select.innerHTML = '<option value="">Erreur de récupération</option>';
             }
         }
@@ -863,7 +995,7 @@
             e.preventDefault();
             const indicator = document.getElementById('install-loader-indicator');
             const submitBtn = document.getElementById('btn-install-submit');
-            
+
             indicator.classList.remove('hidden');
             submitBtn.disabled = true;
 
@@ -884,6 +1016,7 @@
                 const data = await res.json();
 
                 if (data.status === 'ok') {
+                    e.target.reset();
                     closeNewServerModal();
                     activeServerId = data.server.id;
                     localStorage.setItem('goat_active_server', activeServerId);
@@ -902,14 +1035,24 @@
 
         function connectTelemetryWs() {
             if (telemWs) {
+                telemWs.onmessage = null;
+                telemWs.onclose = null;
                 telemWs.close();
+                telemWs = null;
             }
             const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const query = activeServerId ? `?server_id=${encodeURIComponent(activeServerId)}` : '';
-            telemWs = new WebSocket(`${wsProtocol}//${window.location.host}/ws/telemetry${query}`);
+            const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/telemetry${query}`);
+            telemWs = socket;
 
-            telemWs.onmessage = (event) => {
-                const data = JSON.parse(event.data);
+            socket.onmessage = (event) => {
+                if (telemWs !== socket) return;
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (e) {
+                    return;
+                }
                 const mcBadge = document.getElementById('badge-mc');
                 const mcTxt = document.getElementById('txt-mc');
                 if (data.mc_running) {
@@ -920,6 +1063,23 @@
                     mcBadge.className = "h-2 w-2 rounded-full bg-red-500";
                     mcTxt.textContent = "OFFLINE";
                     mcTxt.className = "text-red-400 font-bold";
+                }
+
+                const current = serversList.find(s => s.id === activeServerId);
+                if (current && current.status !== 'missing') {
+                    const liveStatus = data.mc_running ? 'online' : 'stopped';
+                    if (current.status !== liveStatus) {
+                        current.status = liveStatus;
+                        updateStatusBadge(liveStatus);
+                        renderServerTabs();
+                    }
+                }
+            };
+
+            socket.onclose = (event) => {
+                if (telemWs !== socket) return;
+                if (event.code === 1008) {
+                    window.location.replace('/login.html?next=' + encodeURIComponent(window.location.pathname));
                 }
             };
         }

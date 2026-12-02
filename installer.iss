@@ -21,8 +21,8 @@ RestartApplications=no
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-; Copie et met à jour l'application en ignorant les mondes, backups et configurations existantes
-Source: "dist\GOAT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "servers\*,backups\*,servers.json"
+; Copie et met à jour l'application en ignorant les mondes, backups, identifiants et configurations existantes
+Source: "dist\GOAT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "servers\*,backups\*,logs\*,servers.json,auth.json,secret.key"
 
 [Icons]
 Name: "{group}\Genius Open Admin Tool"; Filename: "{app}\GOAT.exe"; IconFilename: "{app}\GOAT.ico"

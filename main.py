@@ -14,12 +14,11 @@ from datetime import datetime
 from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from mcrcon import MCRcon
 
-import ark_installer
 import config
 import mc_installer
 import security
@@ -29,9 +28,10 @@ app = FastAPI(title="Genius Open Admin Tool (GOAT) API", version="pre-alpha")
 SERVERS_FILE = os.path.join(config.BASE_DIR, "servers.json")
 SERVERS_DIR = os.path.join(config.BASE_DIR, "servers")
 os.makedirs(SERVERS_DIR, exist_ok=True)
+UNREGISTERED_MARKER = ".goat-unregistered"
 
 LOADERS = {"vanilla", "forge", "neoforge", "sponge"}
-RAM_RE = re.compile(r"^[1-9]\d{0,2}[MG]$")
+RAM_RE = re.compile(r"^[1-9]\d{0,4}[MG]$")
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z ._()+\-]{0,63}$")
 MAX_LISTING_ENTRIES = 50_000
 SCRIPT_TIMEOUT_SECONDS = int(os.getenv("GOAT_SCRIPT_TIMEOUT", "300"))
@@ -47,6 +47,7 @@ _servers_lock = threading.RLock()
 # --- 0. AUTHENTIFICATION & GARDE-FOUS HTTP ---
 PUBLIC_PATHS = {
     "/login.html",
+    "/favicon.ico",
     "/api/auth/status",
     "/api/auth/login",
     "/api/auth/setup",
@@ -60,10 +61,17 @@ def client_is_local(request: Request):
 
 
 def same_origin(request: Request) -> bool:
+    host = request.headers.get("host", "")
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").lower()
+    if sec_fetch_site == "cross-site":
+        return False
     origin = request.headers.get("origin")
-    if not origin:
-        return True
-    return urlparse(origin).netloc == request.headers.get("host", "")
+    if origin:
+        return urlparse(origin).netloc == host
+    referer = request.headers.get("referer")
+    if referer:
+        return urlparse(referer).netloc == host
+    return True
 
 
 @app.middleware("http")
@@ -186,28 +194,83 @@ def auth_logout():
     return response
 
 
+@app.get("/favicon.ico")
+def get_favicon():
+    ico_path = os.path.join(config.BASE_DIR, "GOAT.ico")
+    if os.path.isfile(ico_path):
+        return FileResponse(ico_path, media_type="image/x-icon")
+    return Response(status_code=204)
+
+
 @app.post("/api/auth/password")
 def auth_change_password(payload: PasswordChangePayload, request: Request):
+    ip = request.client.host if request.client else "unknown"
+    if security.too_many_attempts(ip):
+        return JSONResponse(
+            {"status": "error", "message": "Trop de tentatives. Réessaie dans quelques minutes."},
+            status_code=429,
+        )
     if not security.verify_password(payload.current):
+        security.record_failure(ip)
         return JSONResponse(
             {"status": "error", "message": "Mot de passe actuel incorrect."}, status_code=401
         )
     ok, message = security.set_password(payload.new)
     if not ok:
         return JSONResponse({"status": "error", "message": message}, status_code=400)
+    security.clear_failures(ip)
     security.rotate_secret()
     response = JSONResponse({"status": "ok", "message": message})
     return _set_session_cookie(response, request)
 
 
 # --- 0.1 OUTILS SYSTEME ---
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
 def is_within(child: str, parent: str) -> bool:
     try:
-        child_abs = os.path.abspath(child)
-        parent_abs = os.path.abspath(parent)
+        child_abs = _norm_path(child)
+        parent_abs = _norm_path(parent)
         return os.path.commonpath([child_abs, parent_abs]) == parent_abs
     except ValueError:
         return False
+
+
+def is_drive_root(path: str) -> bool:
+    abs_path = os.path.abspath(path)
+    return os.path.dirname(abs_path) == abs_path
+
+
+def slugify_folder_name(name: str, prefix: str = "") -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_\-]", "_", name.lower()).strip("_-")
+    if not slug:
+        slug = "server"
+    return f"{prefix}{slug}" if prefix else slug
+
+
+def parse_mc_properties(content: str) -> dict:
+    props = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("!"):
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def read_mc_properties_file(server_dir: str) -> dict:
+    props_path = os.path.join(server_dir, "server.properties")
+    if not os.path.isfile(props_path):
+        return {}
+    try:
+        with open(props_path, "r", encoding="utf-8", errors="replace") as f:
+            return parse_mc_properties(f.read())
+    except OSError:
+        return {}
 
 
 def valid_ram(value: str) -> bool:
@@ -222,71 +285,49 @@ def remove_readonly(func, path, excinfo):
         pass
 
 
-ARK_EXECUTABLES = {"shootergameserver.exe"}
-
-
 def scan_server_processes():
-    """Retourne les process de serveurs par jeu.
-
-    Minecraft : clé = dossier de travail (cwd) du process Java.
-    ARK : clé = chemin de l'exécutable du serveur.
-    """
-    found = {"minecraft": {}, "ark": {}}
-    for proc in psutil.process_iter(["pid", "name", "cwd", "exe"]):
+    """Retourne les processus Java Minecraft indexés par dossier de travail (cwd)."""
+    found = {}
+    for proc in psutil.process_iter(["pid", "name", "cwd"]):
         try:
             name = (proc.info.get("name") or "").lower()
             if "java" in name:
                 cwd = proc.info.get("cwd") or ""
                 if cwd:
-                    found["minecraft"][os.path.abspath(cwd).lower()] = proc
-            elif name in ARK_EXECUTABLES:
-                exe = proc.info.get("exe") or ""
-                if exe:
-                    found["ark"][os.path.abspath(exe).lower()] = proc
+                    found[os.path.abspath(cwd).lower()] = proc
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return found
 
 
-def server_process(server_dir: str, game: str = "minecraft", scanned=None):
+def server_process(server_dir: str, scanned=None):
     if not server_dir:
         return None
     base = os.path.abspath(server_dir).lower()
-    scanned = scanned or scan_server_processes()
-    if game == "ark":
-        for exe_path, proc in scanned["ark"].items():
-            if is_within(exe_path, base):
-                return proc
-        return None
-    return scanned["minecraft"].get(base)
+    scanned = scanned if scanned is not None else scan_server_processes()
+    return scanned.get(base)
 
 
 def public_server(srv: dict, scanned=None) -> dict:
-    data = {k: v for k, v in srv.items() if k not in ("rcon_pass", "admin_pass")}
+    data = {k: v for k, v in srv.items() if k != "rcon_pass"}
     server_dir = srv.get("server_dir") or ""
-    game = srv.get("game", "minecraft")
-    scanned = scanned or scan_server_processes()
-    is_up = server_process(server_dir, game, scanned) is not None
+    scanned = scanned if scanned is not None else scan_server_processes()
+    is_up = server_process(server_dir, scanned) is not None
     if not server_dir or not os.path.isdir(server_dir):
         data["status"] = "missing"
     else:
         data["status"] = "online" if is_up else "stopped"
     data["has_rcon_pass"] = bool(srv.get("rcon_pass"))
-    data["has_admin_pass"] = bool(srv.get("admin_pass"))
-    data["game"] = game
     return data
 
 
 def kill_server_processes(server_dir):
-    base = os.path.abspath(server_dir).lower()
-    for proc in psutil.process_iter(["pid", "name", "cwd", "exe"]):
+    base = os.path.abspath(server_dir)
+    for proc in psutil.process_iter(["pid", "name", "cwd"]):
         try:
             name = (proc.info.get("name") or "").lower()
             cwd = proc.info.get("cwd") or ""
-            exe = proc.info.get("exe") or ""
-            is_minecraft = "java" in name and cwd and is_within(cwd, base)
-            is_ark = name in ARK_EXECUTABLES and exe and is_within(exe, base)
-            if is_minecraft or is_ark:
+            if "java" in name and cwd and is_within(cwd, base):
                 proc.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -349,52 +390,8 @@ def find_server_executable(target_dir):
     return None, None, None
 
 
-def detect_game(server_dir: str) -> str:
-    """Devine le jeu d'un dossier : ARK SE si l'exécutable serveur est présent, sinon Minecraft."""
-    try:
-        if os.path.isfile(os.path.join(server_dir, "ShooterGame", "Binaries", "Win64", "ShooterGameServer.exe")):
-            return "ark"
-    except OSError:
-        pass
-    return "minecraft"
-
-
-def find_ark_launcher(target_dir):
-    """Retourne (type, chemin, dossier) pour lancer un serveur ARK."""
-    if not os.path.isdir(target_dir):
-        return None, None, None
-
-    for name in ("start_ark.bat", "ark.bat", "goat_ark.bat", "run.bat", "start.bat", "launch.bat"):
-        full_path = os.path.join(target_dir, name)
-        if os.path.isfile(full_path):
-            return "bat", full_path, target_dir
-
-    for entry in os.scandir(target_dir):
-        if not entry.is_file() or not entry.name.lower().endswith(".bat"):
-            continue
-        try:
-            with open(entry.path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read(4096).lower()
-            if "shootergameserver" in content:
-                return "bat", entry.path, target_dir
-        except OSError:
-            continue
-
-    full_path = os.path.join(target_dir, "ShooterGame", "Binaries", "Win64", "ShooterGameServer.exe")
-    if os.path.isfile(full_path):
-        return "exe", full_path, os.path.dirname(full_path)
-
-    return None, None, None
-
-
 def server_log_paths(srv: dict):
     server_dir = srv.get("server_dir") or ""
-    if srv.get("game", "minecraft") == "ark":
-        logs_dir = os.path.join(server_dir, "ShooterGame", "Saved", "Logs")
-        return [
-            os.path.join(logs_dir, "ShooterGame.log"),
-            os.path.join(logs_dir, "ShooterGameBackup.log"),
-        ]
     return [os.path.join(server_dir, "logs", "latest.log")]
 
 
@@ -405,14 +402,11 @@ def load_servers():
             with open(SERVERS_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
                 for s in saved:
+                    if s.get("game", "minecraft") != "minecraft":
+                        continue
                     s_dir = os.path.abspath(s.get("server_dir", ""))
                     if "ram_max" not in s:
                         s["ram_max"] = "4G"
-                    if "game" not in s:
-                        s["game"] = detect_game(s_dir) if os.path.isdir(s_dir) else "minecraft"
-                    if s["game"] == "ark":
-                        s.setdefault("map", "TheIsland")
-                        s.setdefault("query_port", 27015)
                     # Un dossier temporairement inaccessible ne doit pas effacer
                     # la configuration du serveur (mot de passe RCON, ports...).
                     if os.path.isdir(s_dir):
@@ -424,61 +418,52 @@ def load_servers():
             servers = []
 
     if os.path.exists(SERVERS_DIR):
+        known_dirs = {_norm_path(s.get("server_dir", "")) for s in servers if s.get("server_dir")}
         for entry in os.scandir(SERVERS_DIR):
             if entry.is_dir():
-                # Installation SteamCMD en cours : le serveur n'est pas encore déclaré.
-                if os.path.exists(os.path.join(entry.path, ark_installer.INSTALL_MARKER)):
+                if os.path.exists(os.path.join(entry.path, UNREGISTERED_MARKER)):
                     continue
                 srv_id = f"srv-{entry.name}"
-                existing = next((s for s in servers if s.get("id") == srv_id), None)
-                if not existing:
-                    game = detect_game(entry.path)
-                    if game == "ark":
-                        used_rcon = {int(s.get("rcon_port", 0)) for s in servers if s.get("game") == "ark"}
-                        used_game = {int(s.get("server_port", 0)) for s in servers if s.get("game") == "ark"}
-                        used_query = {int(s.get("query_port", 0)) for s in servers if s.get("game") == "ark"}
-                        offset = 0
-                        while (
-                            (27020 + offset) in used_rcon
-                            or (7777 + offset) in used_game
-                            or (27015 + offset) in used_query
-                        ):
-                            offset += 1
-                        servers.append({
-                            "id": srv_id,
-                            "name": entry.name.replace("_", " ").capitalize(),
-                            "game": "ark",
-                            "loader": "ark",
-                            "map": "TheIsland",
-                            "query_port": 27015 + offset,
-                            "rcon_host": "127.0.0.1",
-                            "rcon_port": 27020 + offset,
-                            "server_port": 7777 + offset,
-                            "rcon_pass": config.RCON_PASSWORD,
-                            "server_dir": os.path.abspath(entry.path),
-                            "ram_max": "",
-                            "status": "ready"
-                        })
-                        continue
-
-                    used_rcon = [s.get("rcon_port", 25575) for s in servers]
-                    next_rcon = 25575
-                    while next_rcon in used_rcon:
-                        next_rcon += 1
+                entry_norm = _norm_path(entry.path)
+                existing = next(
+                    (
+                        s for s in servers
+                        if s.get("id") == srv_id
+                        or (s.get("server_dir") and _norm_path(s.get("server_dir")) == entry_norm)
+                    ),
+                    None,
+                )
+                if not existing and entry_norm not in known_dirs:
+                    props = read_mc_properties_file(entry.path)
+                    used_rcon = {int(s.get("rcon_port", 25575)) for s in servers}
+                    try:
+                        next_rcon = int(props.get("rcon.port", 0))
+                    except ValueError:
+                        next_rcon = 0
+                    if not (1 <= next_rcon <= 65535):
+                        next_rcon = 25575
+                        while next_rcon in used_rcon:
+                            next_rcon += 1
+                    try:
+                        srv_port = int(props.get("server-port", 0))
+                    except ValueError:
+                        srv_port = 0
+                    if not (1 <= srv_port <= 65535):
+                        srv_port = 25565 + (next_rcon - 25575)
 
                     servers.append({
                         "id": srv_id,
                         "name": entry.name.replace("_", " ").capitalize(),
-                        "game": "minecraft",
                         "rcon_host": "127.0.0.1",
                         "rcon_port": next_rcon,
-                        "server_port": 25565 + (next_rcon - 25575),
-                        "rcon_pass": config.RCON_PASSWORD,
+                        "server_port": srv_port,
+                        "rcon_pass": props.get("rcon.password") or config.RCON_PASSWORD,
                         "server_dir": os.path.abspath(entry.path),
                         "ram_max": "4G",
                         "status": "ready"
                     })
-                else:
+                    known_dirs.add(entry_norm)
+                elif existing:
                     existing["server_dir"] = os.path.abspath(entry.path)
 
     save_servers(servers)
@@ -486,10 +471,17 @@ def load_servers():
 
 
 def save_servers(servers):
-    tmp = f"{SERVERS_FILE}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(servers, f, indent=4)
-    os.replace(tmp, SERVERS_FILE)
+    tmp = f"{SERVERS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(servers, f, indent=4)
+        os.replace(tmp, SERVERS_FILE)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 servers_db = load_servers()
@@ -535,28 +527,6 @@ class ImportServerPayload(BaseModel):
     ram_max: str = "4G"
 
 
-class ArkImportPayload(BaseModel):
-    name: str
-    server_dir: str
-    map: str = "TheIsland"
-    server_port: int = 7777
-    query_port: int = 27015
-    rcon_port: int = 27020
-    rcon_pass: str = "nexus_pass"
-
-
-class ArkCreatePayload(BaseModel):
-    name: str
-    map: str = "TheIsland"
-    version: str = ark_installer.DEFAULT_VERSION
-    server_port: int = 0
-    query_port: int = 0
-    rcon_port: int = 0
-    rcon_pass: str = "nexus_pass"
-    admin_pass: str = ""
-    max_players: int = 70
-
-
 class PropertiesSavePayload(BaseModel):
     server_id: str
     content: str
@@ -568,22 +538,23 @@ class RamUpdatePayload(BaseModel):
 
 
 # --- 1. GESTION DES SERVEURS, IMPORT, RAM & SUPPRESSION ---
+def _listening_ports():
+    ports = set()
+    try:
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                ports.add(int(conn.laddr.port))
+    except Exception:
+        pass
+    return ports
+
+
 @app.get("/api/mc/servers")
 def get_servers():
     global servers_db
     with _servers_lock:
         servers_db = load_servers()
-        snapshot = [dict(s) for s in servers_db if s.get("game", "minecraft") == "minecraft"]
-    scanned = scan_server_processes()
-    return [public_server(s, scanned) for s in snapshot]
-
-
-@app.get("/api/ark/servers")
-def get_ark_servers():
-    global servers_db
-    with _servers_lock:
-        servers_db = load_servers()
-        snapshot = [dict(s) for s in servers_db if s.get("game") == "ark"]
+        snapshot = [dict(s) for s in servers_db]
     scanned = scan_server_processes()
     return [public_server(s, scanned) for s in snapshot]
 
@@ -601,8 +572,9 @@ def update_server_ram(payload: RamUpdatePayload):
         srv["ram_max"] = payload.ram_max.strip()
         apply_ram_to_server_files(srv.get("server_dir", ""), srv["ram_max"])
         save_servers(servers_db)
+        srv_name = srv["name"]
 
-    return {"status": "ok", "message": f"RAM allouée fixée à {payload.ram_max} pour {srv['name']}."}
+    return {"status": "ok", "message": f"RAM allouée fixée à {payload.ram_max.strip()} pour {srv_name}."}
 
 
 def _forbidden_import_dirs():
@@ -612,6 +584,15 @@ def _forbidden_import_dirs():
         if value:
             protected.append(value)
     return [os.path.abspath(p) for p in protected if p]
+
+
+def _clear_unregistered_marker(target_dir: str):
+    marker = os.path.join(target_dir, UNREGISTERED_MARKER)
+    if os.path.exists(marker):
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
 
 
 @app.post("/api/mc/servers/import")
@@ -626,352 +607,90 @@ def import_server(payload: ImportServerPayload):
     if not os.path.isdir(target_dir):
         return {"status": "error", "message": f"Dossier introuvable sur le disque : {target_dir}"}
 
-    if target_dir == os.path.abspath(os.sep):
+    if is_drive_root(target_dir):
         return {"status": "error", "message": "Impossible d'importer la racine d'un disque."}
 
-    for protected in _forbidden_import_dirs():
-        if is_within(target_dir, protected) and target_dir != protected:
-            return {
-                "status": "error",
-                "message": f"Import refusé : {target_dir} se trouve dans un dossier protégé ({protected}).",
-            }
+    # Autorise la réimportation d'un sous-dossier explicitement retiré dans servers/,
+    # tout en bloquant la racine du panel et les dossiers système protégés.
+    is_own_server_subdir = (
+        is_within(target_dir, SERVERS_DIR)
+        and _norm_path(target_dir) != _norm_path(SERVERS_DIR)
+    )
+    if not is_own_server_subdir:
+        for protected in _forbidden_import_dirs():
+            if is_within(target_dir, protected):
+                return {
+                    "status": "error",
+                    "message": f"Import refusé : {target_dir} se trouve dans un dossier protégé ({protected}).",
+                }
 
     exec_type, target_file, _ = find_server_executable(target_dir)
     if not exec_type:
         return {"status": "error", "message": f"Aucun fichier run.bat ou server.jar trouvé dans : {target_dir}"}
 
-    if detect_game(target_dir) == "ark":
-        return {"status": "error", "message": "Ce dossier contient un serveur ARK : utilise l'onglet ARK."}
-
     if not valid_ram(payload.ram_max):
         return {"status": "error", "message": "Format RAM invalide (exemples : 4G, 8192M)."}
-
-    folder_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
-    srv_id = f"srv-imp-{folder_name}"
-
-    with _servers_lock:
-        if any(s.get("id") == srv_id or os.path.abspath(s.get("server_dir", "")) == target_dir for s in servers_db):
-            return {"status": "error", "message": "Ce dossier de serveur est déjà enregistré dans le panel."}
-
-        used_rcon = [s.get("rcon_port", 25575) for s in servers_db]
-        final_rcon = payload.rcon_port
-        while final_rcon in used_rcon:
-            final_rcon += 1
-
-        apply_ram_to_server_files(target_dir, payload.ram_max)
-
-        new_srv = {
-            "id": srv_id,
-            "name": name,
-            "game": "minecraft",
-            "loader": "imported",
-            "version": "custom",
-            "rcon_host": "127.0.0.1",
-            "rcon_port": final_rcon,
-            "server_port": 25565 + (final_rcon - 25575),
-            "rcon_pass": payload.rcon_pass,
-            "server_dir": target_dir,
-            "ram_max": payload.ram_max,
-            "status": "ready"
-        }
-
-        servers_db.append(new_srv)
-        save_servers(servers_db)
-
-    return {"status": "ok", "server": public_server(new_srv)}
-
-
-@app.post("/api/ark/servers/import")
-def import_ark_server(payload: ArkImportPayload):
-    global servers_db
-    name = (payload.name or "").strip()
-    if not name or len(name) > 64 or "\n" in name or "\r" in name:
-        return {"status": "error", "message": "Nom de serveur invalide (1 à 64 caractères)."}
-
-    target_dir = os.path.abspath(payload.server_dir.strip().strip('"').strip("'"))
-    if not os.path.isdir(target_dir):
-        return {"status": "error", "message": f"Dossier introuvable sur le disque : {target_dir}"}
-    if target_dir == os.path.abspath(os.sep):
-        return {"status": "error", "message": "Impossible d'importer la racine d'un disque."}
-    for protected in _forbidden_import_dirs():
-        if is_within(target_dir, protected) and target_dir != protected:
-            return {
-                "status": "error",
-                "message": f"Import refusé : {target_dir} se trouve dans un dossier protégé ({protected}).",
-            }
-
-    launcher_type, launcher, _ = find_ark_launcher(target_dir)
-    if not launcher:
-        return {
-            "status": "error",
-            "message": "Aucun serveur ARK détecté : il faut un dossier ShooterGame, un lanceur .bat ou l'exécutable ShooterGameServer.",
-        }
-
-    if detect_game(target_dir) != "ark":
-        return {"status": "error", "message": "Ce dossier ne ressemble pas à une installation ARK."}
-
-    map_name = (payload.map or "").strip()
-    if not re.match(r"^[A-Za-z0-9_\-\.]{1,64}$", map_name):
-        return {"status": "error", "message": "Nom de map invalide (exemple : TheIsland, Ragnarok)."}
-
-    for label, port in (("jeu", payload.server_port), ("query", payload.query_port), ("RCON", payload.rcon_port)):
-        if not (1 <= int(port) <= 65535):
-            return {"status": "error", "message": f"Port {label} invalide."}
-    if len({payload.server_port, payload.query_port, payload.rcon_port}) != 3:
-        return {"status": "error", "message": "Les ports jeu, query et RCON doivent être différents."}
+    if not (1 <= int(payload.rcon_port) <= 65535):
+        return {"status": "error", "message": "Port RCON invalide (1 à 65535)."}
     if not (4 <= len(payload.rcon_pass) <= 64) or "\r" in payload.rcon_pass or "\n" in payload.rcon_pass:
         return {"status": "error", "message": "Mot de passe RCON invalide (4 à 64 caractères)."}
 
-    folder_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
-    srv_id = f"srv-ark-{folder_name}"
+    folder_name = slugify_folder_name(name)
+    srv_id = f"srv-imp-{folder_name}"
+    target_norm = _norm_path(target_dir)
+
+    props = read_mc_properties_file(target_dir)
+    try:
+        detected_port = int(props.get("server-port", 0))
+    except ValueError:
+        detected_port = 0
+    server_port = detected_port if 1 <= detected_port <= 65535 else 25565
 
     with _servers_lock:
         if any(
             s.get("id") == srv_id
-            or os.path.abspath(s.get("server_dir", "")) == target_dir
+            or (s.get("server_dir") and _norm_path(s.get("server_dir")) == target_norm)
             for s in servers_db
         ):
-            return {"status": "error", "message": "Ce dossier de serveur est déjà enregistré dans le panel."}
+            return {"status": "error", "message": "Ce nom ou ce dossier de serveur est déjà enregistré dans le panel."}
 
         for s in servers_db:
-            if s.get("game") != "ark":
-                continue
             if int(s.get("rcon_port", 0)) == int(payload.rcon_port):
-                return {"status": "error", "message": f"Le port RCON {payload.rcon_port} est déjà utilisé par {s['name']}."}
-            if int(s.get("server_port", 0)) == int(payload.server_port):
-                return {"status": "error", "message": f"Le port de jeu {payload.server_port} est déjà utilisé par {s['name']}."}
-            if int(s.get("query_port", 0)) == int(payload.query_port):
-                return {"status": "error", "message": f"Le port Query {payload.query_port} est déjà utilisé par {s['name']}."}
+                return {
+                    "status": "error",
+                    "message": f"Le port RCON {payload.rcon_port} est déjà utilisé par {s['name']}. Modifie rcon.port dans server.properties puis réessaie.",
+                }
+
+        _clear_unregistered_marker(target_dir)
+        apply_ram_to_server_files(target_dir, payload.ram_max.strip())
 
         new_srv = {
             "id": srv_id,
             "name": name,
-            "game": "ark",
-            "loader": "ark",
-            "map": map_name,
-            "server_port": int(payload.server_port),
-            "query_port": int(payload.query_port),
+            "loader": "imported",
+            "version": "custom",
             "rcon_host": "127.0.0.1",
             "rcon_port": int(payload.rcon_port),
+            "server_port": server_port,
             "rcon_pass": payload.rcon_pass,
             "server_dir": target_dir,
-            "ram_max": "",
-            "launcher": launcher_type,
+            "ram_max": payload.ram_max.strip(),
             "status": "ready"
         }
+
         servers_db.append(new_srv)
         save_servers(servers_db)
 
     return {"status": "ok", "server": public_server(new_srv)}
 
 
-# --- 1bis. CRÉATION D'UN SERVEUR ARK (STEAMCMD + API STEAM) ---
-def _listening_ports():
-    ports = set()
-    try:
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.status == psutil.CONN_LISTEN and conn.laddr:
-                ports.add(int(conn.laddr.port))
-    except Exception:
-        pass
-    return ports
-
-
-def allocate_ark_ports():
-    """Trio (jeu, query, RCON) libre pour un nouveau serveur ARK."""
-    with _servers_lock:
-        taken = set()
-        for s in servers_db:
-            if s.get("game") != "ark":
-                continue
-            for key in ("server_port", "query_port", "rcon_port"):
-                try:
-                    taken.add(int(s.get(key)))
-                except (TypeError, ValueError):
-                    continue
-    busy = taken | _listening_ports()
-    offset = 0
-    while offset < 2000:
-        trio = (7777 + offset, 27015 + offset, 27020 + offset)
-        if not busy.intersection(trio):
-            return trio
-        offset += 1
-    raise RuntimeError("Aucun port ARK libre trouvé.")
-
-
-@app.get("/api/ark/catalog")
-async def get_ark_catalog():
-    return await ark_installer.catalog_payload()
-
-
-@app.post("/api/ark/steamcmd/install")
-def install_steamcmd_api():
-    job, error = ark_installer.start_steamcmd_job()
-    if error:
-        return {"status": "error", "message": error}
-    return {"status": "ok", "job": ark_installer.public_job(job)}
-
-
-@app.get("/api/ark/install/status")
-def ark_install_status(job_id: str = ""):
-    return {"status": "ok", "job": ark_installer.get_status(job_id)}
-
-
-@app.post("/api/ark/servers/create")
-async def create_ark_server(payload: ArkCreatePayload):
-    global servers_db
-    name = (payload.name or "").strip()
-    if not name or len(name) > 64 or "\n" in name or "\r" in name:
-        return {"status": "error", "message": "Nom de serveur invalide (1 à 64 caractères, sans retour à la ligne)."}
-
-    map_id = (payload.map or "").strip()
-    if not re.match(r"^[A-Za-z0-9_\-\.]{1,64}$", map_id):
-        return {"status": "error", "message": "Nom de map invalide (exemple : TheIsland, Ragnarok)."}
-
-    version_key = (payload.version or "").strip().lower()
-    if version_key not in ark_installer.VERSIONS:
-        return {
-            "status": "error",
-            "message": "Version ARK inconnue : choisis Pré-Aquatica (recommandée pour les mods) ou la dernière version.",
-        }
-    version_info = ark_installer.VERSIONS[version_key]
-
-    if not (4 <= len(payload.rcon_pass) <= 64) or "\r" in payload.rcon_pass or "\n" in payload.rcon_pass:
-        return {"status": "error", "message": "Mot de passe RCON invalide (4 à 64 caractères)."}
-    if len(payload.admin_pass) > 64 or "\r" in payload.admin_pass or "\n" in payload.admin_pass:
-        return {"status": "error", "message": "Mot de passe admin invalide (64 caractères maximum)."}
-    if not (1 <= int(payload.max_players) <= 200):
-        return {"status": "error", "message": "Nombre de joueurs invalide (1 à 200)."}
-
-    requested = (payload.server_port, payload.query_port, payload.rcon_port)
-    if any(requested):
-        if not all(requested):
-            return {"status": "error", "message": "Renseigne les trois ports, ou laisse les trois vides pour un choix automatique."}
-        for label, port in zip(("jeu", "query", "RCON"), requested):
-            if not (1 <= int(port) <= 65535):
-                return {"status": "error", "message": f"Port {label} invalide."}
-        if len({int(p) for p in requested}) != 3:
-            return {"status": "error", "message": "Les ports jeu, query et RCON doivent être différents."}
-        busy = _listening_ports()
-        with _servers_lock:
-            for s in servers_db:
-                if s.get("game") == "ark":
-                    for key in ("server_port", "query_port", "rcon_port"):
-                        try:
-                            busy.add(int(s.get(key)))
-                        except (TypeError, ValueError):
-                            continue
-        clash = sorted({int(p) for p in requested}.intersection(busy))
-        if clash:
-            return {
-                "status": "error",
-                "message": f"Port(s) déjà utilisé(s) : {', '.join(str(p) for p in clash)}. Laisse les champs vides pour un choix automatique.",
-            }
-        server_port, query_port, rcon_port = (int(p) for p in requested)
-    else:
-        try:
-            server_port, query_port, rcon_port = allocate_ark_ports()
-        except RuntimeError as exc:
-            return {"status": "error", "message": str(exc)}
-
-    folder_name = "ark_" + re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
-    srv_id = f"srv-{folder_name}"
-    server_path = os.path.abspath(os.path.join(SERVERS_DIR, folder_name))
-
-    with _servers_lock:
-        servers_db = load_servers()
-        if any(s.get("id") == srv_id for s in servers_db):
-            return {"status": "error", "message": f"Un serveur ARK nommé {name} existe déjà."}
-        if any(os.path.abspath(s.get("server_dir", "")) == server_path for s in servers_db):
-            return {"status": "error", "message": "Ce dossier de serveur est déjà enregistré dans le panel."}
-        if os.path.isdir(server_path) and os.listdir(server_path):
-            if not os.path.exists(os.path.join(server_path, ark_installer.INSTALL_MARKER)):
-                return {"status": "error", "message": f"Le dossier {server_path} existe déjà et n'est pas vide."}
-
-    app_ids, app_labels, warnings = await ark_installer.resolve_map_apps(map_id)
-
-    new_srv = {
-        "id": srv_id,
-        "name": name,
-        "game": "ark",
-        "loader": "ark",
-        "map": map_id,
-        "version": version_key,
-        "version_label": version_info["label"],
-        "server_port": server_port,
-        "query_port": query_port,
-        "rcon_host": "127.0.0.1",
-        "rcon_port": rcon_port,
-        "rcon_pass": payload.rcon_pass,
-        "admin_pass": payload.admin_pass,
-        "max_players": int(payload.max_players),
-        "server_dir": server_path,
-        "ram_max": "",
-    }
-
-    def _register(job):
-        global servers_db
-        with _servers_lock:
-            current = load_servers()
-            current = [s for s in current if s.get("id") != srv_id]
-            current.append(dict(new_srv))
-            save_servers(current)
-            servers_db = current
-
-    params = {
-        "name": name,
-        "map": map_id,
-        "version": version_key,
-        "version_label": version_info["label"],
-        "branch": version_info["branch"],
-        "server_port": server_port,
-        "query_port": query_port,
-        "rcon_port": rcon_port,
-        "rcon_pass": payload.rcon_pass,
-        "admin_pass": payload.admin_pass,
-        "max_players": int(payload.max_players),
-        "server_dir": server_path,
-        "server_id": srv_id,
-        "app_ids": app_ids,
-        "app_labels": app_labels,
-        "warnings": warnings,
-    }
-
-    job, error = ark_installer.start_server_job(params, _register)
-    if error:
-        return {"status": "error", "message": error}
-
-    return {
-        "status": "ok",
-        "message": f"Installation de {name} lancée ({version_info['label']}) : SteamCMD télécharge {len(app_ids)} application(s).",
-        "job": ark_installer.public_job(job),
-        "preview": {
-            "id": srv_id,
-            "name": name,
-            "map": map_id,
-            "version": version_key,
-            "version_label": version_info["label"],
-            "server_port": server_port,
-            "query_port": query_port,
-            "rcon_port": rcon_port,
-            "server_dir": server_path,
-        },
-    }
-
-
 @app.delete("/api/mc/servers/{server_id}")
 async def delete_server(server_id: str, delete_files: bool = False):
-    return await _delete_server(server_id, delete_files, "minecraft")
-
-
-async def _delete_server(server_id: str, delete_files: bool, expected_game: str):
     global servers_db
     with _servers_lock:
         srv = next((s for s in servers_db if s["id"] == server_id), None)
         if not srv:
             return {"status": "error", "message": f"Serveur introuvable : {server_id}"}
-        if expected_game and srv.get("game", "minecraft") != expected_game:
-            return {"status": "error", "message": "Ce serveur n'appartient pas à cet onglet."}
         srv = dict(srv)
 
     target_dir = os.path.abspath(srv.get("server_dir", ""))
@@ -983,32 +702,53 @@ async def _delete_server(server_id: str, delete_files: bool, expected_game: str)
             except Exception:
                 pass
 
-    try:
-        with MCRcon(srv["rcon_host"], srv["rcon_pass"], port=srv["rcon_port"], timeout=2) as mcr:
-            mcr.command("SaveWorld" if srv.get("game") == "ark" else "save-all")
-            mcr.command("DoExit" if srv.get("game") == "ark" else "stop")
-    except Exception:
-        pass
+    def _graceful_rcon_shutdown():
+        try:
+            with MCRcon(srv["rcon_host"], srv["rcon_pass"], port=srv["rcon_port"], timeout=2) as mcr:
+                mcr.command("save-all")
+                mcr.command("stop")
+        except Exception:
+            pass
 
-    if os.path.isdir(target_dir):
-        kill_server_processes(target_dir)
+    if delete_files or await asyncio.to_thread(server_process, target_dir) is not None:
+        await asyncio.to_thread(_graceful_rcon_shutdown)
 
-    for _ in range(20):
-        if server_process(target_dir, srv.get("game", "minecraft")) is None:
-            break
-        await asyncio.sleep(0.25)
+        for _ in range(12):
+            if await asyncio.to_thread(server_process, target_dir) is None:
+                break
+            await asyncio.sleep(0.25)
+
+        if os.path.isdir(target_dir) and await asyncio.to_thread(server_process, target_dir) is not None:
+            await asyncio.to_thread(kill_server_processes, target_dir)
+
+        for _ in range(20):
+            if await asyncio.to_thread(server_process, target_dir) is None:
+                break
+            await asyncio.sleep(0.25)
 
     deleted_from_disk = False
     disk_note = ""
+    inside_servers = (
+        bool(target_dir)
+        and is_within(target_dir, SERVERS_DIR)
+        and _norm_path(target_dir) != _norm_path(SERVERS_DIR)
+    )
     if delete_files and os.path.isdir(target_dir):
-        if not is_within(target_dir, SERVERS_DIR):
+        if not inside_servers:
             disk_note = " Fichiers conservés : ce dossier est hors de servers/."
         else:
             try:
-                shutil.rmtree(target_dir, onerror=remove_readonly)
+                await asyncio.to_thread(shutil.rmtree, target_dir, onerror=remove_readonly)
                 deleted_from_disk = True
             except Exception as e:
                 return {"status": "error", "message": f"Erreur suppression disque : {str(e)}"}
+    elif not delete_files and inside_servers and os.path.isdir(target_dir):
+        # Empêche load_servers() de réenregistrer automatiquement un serveur volontairement retiré.
+        try:
+            with open(os.path.join(target_dir, UNREGISTERED_MARKER), "w", encoding="utf-8") as f:
+                f.write(f"Retiré du panel le {datetime.now().isoformat(timespec='seconds')}\n")
+        except OSError:
+            pass
 
     with _servers_lock:
         servers_db = [s for s in servers_db if s["id"] != server_id]
@@ -1018,16 +758,12 @@ async def _delete_server(server_id: str, delete_files: bool, expected_game: str)
     return {"status": "ok", "message": f"Serveur {srv['name']} retiré{detail}{disk_note}"}
 
 
-@app.delete("/api/ark/servers/{server_id}")
-async def delete_ark_server(server_id: str, delete_files: bool = False):
-    return await _delete_server(server_id, delete_files, "ark")
-
-
 # --- 2. EDITION DE SERVER.PROPERTIES ---
 @app.get("/api/mc/properties")
 def get_properties(server_id: str):
-    global servers_db
-    srv = next((s for s in servers_db if s["id"] == server_id), None)
+    with _servers_lock:
+        srv = next((s for s in servers_db if s["id"] == server_id), None)
+        srv = dict(srv) if srv else None
     if not srv or not srv.get("server_dir"):
         return {"status": "error", "message": "Serveur introuvable"}
 
@@ -1049,17 +785,44 @@ def save_properties(payload: PropertiesSavePayload):
     if len(payload.content) > 1_000_000:
         return {"status": "error", "message": "Contenu trop volumineux (1 Mo max)."}
 
-    srv = next((s for s in servers_db if s["id"] == payload.server_id), None)
-    if not srv or not srv.get("server_dir"):
-        return {"status": "error", "message": "Serveur introuvable"}
+    with _servers_lock:
+        srv = next((s for s in servers_db if s["id"] == payload.server_id), None)
+        if not srv or not srv.get("server_dir"):
+            return {"status": "error", "message": "Serveur introuvable"}
 
-    props_file = os.path.join(srv["server_dir"], "server.properties")
-    try:
-        with open(props_file, "w", encoding="utf-8") as f:
-            f.write(payload.content)
-        return {"status": "ok", "message": "server.properties enregistré avec succès !"}
-    except Exception as e:
-        return {"status": "error", "message": f"Erreur écriture : {str(e)}"}
+        props_file = os.path.join(srv["server_dir"], "server.properties")
+        try:
+            with open(props_file, "w", encoding="utf-8") as f:
+                f.write(payload.content)
+        except Exception as e:
+            return {"status": "error", "message": f"Erreur écriture : {str(e)}"}
+
+        # Synchronise les ports et le mot de passe RCON dans servers.json.
+        parsed = parse_mc_properties(payload.content)
+        updated = False
+        if "server-port" in parsed:
+            try:
+                p = int(parsed["server-port"])
+                if 1 <= p <= 65535 and srv.get("server_port") != p:
+                    srv["server_port"] = p
+                    updated = True
+            except ValueError:
+                pass
+        if "rcon.port" in parsed:
+            try:
+                rp = int(parsed["rcon.port"])
+                if 1 <= rp <= 65535 and srv.get("rcon_port") != rp:
+                    srv["rcon_port"] = rp
+                    updated = True
+            except ValueError:
+                pass
+        if "rcon.password" in parsed and parsed["rcon.password"] != srv.get("rcon_pass"):
+            srv["rcon_pass"] = parsed["rcon.password"]
+            updated = True
+        if updated:
+            save_servers(servers_db)
+
+    return {"status": "ok", "message": "server.properties enregistré avec succès !"}
 
 
 # --- 3. TELECHARGEMENT & VERSIONS DISTANTES ---
@@ -1075,58 +838,78 @@ async def get_remote_versions(loader: str):
 async def install_server(payload: AutoInstallPayload):
     global servers_db
     name = (payload.name or "").strip()
+    loader = (payload.loader or "").lower().strip()
+    version = (payload.version or "").strip()
+    ram_max = (payload.ram_max or "").strip()
+
     if not name or len(name) > 64 or "\n" in name or "\r" in name:
         return {"status": "error", "message": "Nom de serveur invalide (1 à 64 caractères)."}
-    if payload.loader.lower() not in LOADERS:
+    if loader not in LOADERS:
         return {"status": "error", "message": f"Loader inconnu : {payload.loader}"}
-    if not VERSION_RE.match(payload.version.strip()):
+    if not VERSION_RE.match(version) or ".." in version:
         return {"status": "error", "message": "Version invalide."}
-    if not valid_ram(payload.ram_max):
+    if not valid_ram(ram_max):
         return {"status": "error", "message": "Format RAM invalide (exemples : 4G, 8192M)."}
     if not (4 <= len(payload.rcon_pass) <= 64) or "\r" in payload.rcon_pass or "\n" in payload.rcon_pass:
         return {"status": "error", "message": "Mot de passe RCON invalide (4 à 64 caractères)."}
 
-    folder_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name.lower())
+    folder_name = slugify_folder_name(name)
     srv_id = f"srv-{folder_name}"
     server_path = os.path.abspath(os.path.join(SERVERS_DIR, folder_name))
+    server_norm = _norm_path(server_path)
 
+    busy_ports = _listening_ports()
     with _servers_lock:
-        if any(s.get("id") == srv_id for s in servers_db):
+        servers_db = load_servers()
+        if any(
+            s.get("id") == srv_id
+            or (s.get("server_dir") and _norm_path(s.get("server_dir")) == server_norm)
+            for s in servers_db
+        ):
             return {"status": "error", "message": f"Un serveur nommé {name} existe déjà."}
+        if os.path.isdir(server_path) and os.listdir(server_path):
+            return {"status": "error", "message": f"Le dossier {server_path} existe déjà et n'est pas vide."}
 
-        existing_rcon_ports = [s.get("rcon_port", 25575) for s in servers_db]
-        new_rcon_port = 25575
-        while new_rcon_port in existing_rcon_ports:
-            new_rcon_port += 1
+        taken_ports = set(busy_ports)
+        for s in servers_db:
+            for key in ("rcon_port", "server_port"):
+                try:
+                    taken_ports.add(int(s.get(key)))
+                except (TypeError, ValueError):
+                    continue
 
-    new_server_port = 25565 + (new_rcon_port - 25575)
+        offset = 0
+        while (25575 + offset) in taken_ports or (25565 + offset) in taken_ports:
+            offset += 1
+        new_rcon_port = 25575 + offset
+        new_server_port = 25565 + offset
 
     try:
         await mc_installer.setup_server_files(
             server_dir=server_path,
-            loader=payload.loader,
-            version=payload.version,
+            loader=loader,
+            version=version,
             rcon_port=new_rcon_port,
             server_port=new_server_port,
             rcon_pass=payload.rcon_pass,
-            ram_max=payload.ram_max
+            ram_max=ram_max
         )
 
         new_srv = {
             "id": srv_id,
             "name": name,
-            "game": "minecraft",
-            "loader": payload.loader,
-            "version": payload.version,
+            "loader": loader,
+            "version": version,
             "rcon_host": "127.0.0.1",
             "rcon_port": new_rcon_port,
             "server_port": new_server_port,
             "rcon_pass": payload.rcon_pass,
             "server_dir": server_path,
-            "ram_max": payload.ram_max,
+            "ram_max": ram_max,
             "status": "ready"
         }
         with _servers_lock:
+            servers_db = [s for s in servers_db if s.get("id") != srv_id]
             servers_db.append(new_srv)
             save_servers(servers_db)
 
@@ -1136,13 +919,12 @@ async def install_server(payload: AutoInstallPayload):
 
 
 # --- 4. COMMANDES RCON & PROCESSUS ---
-def _resolve_server(server_id: str, expected_game: str):
-    srv = next((s for s in servers_db if s["id"] == server_id), None)
+def _resolve_server(server_id: str):
+    with _servers_lock:
+        srv = next((s for s in servers_db if s["id"] == server_id), None)
+        srv = dict(srv) if srv else None
     if not srv:
         return None, {"status": "error", "message": f"Serveur introuvable : {server_id}"}
-    if expected_game and srv.get("game", "minecraft") != expected_game:
-        label = "ARK" if srv.get("game") == "ark" else "Minecraft"
-        return None, {"status": "error", "message": f"Ce serveur est un serveur {label}."}
     return srv, None
 
 
@@ -1151,77 +933,42 @@ def _run_rcon(srv: dict, command: str, timeout: int = 5):
         return mcr.command(command)
 
 
-def _send_command(server_id: str, command: str, game: str):
-    srv, error = _resolve_server(server_id, game)
-    if error:
-        return error
-
-    if len(command) > 1000 or "\r" in command or "\n" in command:
-        return {"status": "error", "message": "Commande invalide."}
-
-    try:
-        return {"status": "ok", "response": _run_rcon(srv, command)}
-    except Exception as e:
-        return {"status": "error", "message": f"Échec RCON ({srv['name']}): {str(e)}"}
+def _run_rcon_save_and_stop(srv: dict, timeout: int = 5):
+    with MCRcon(srv["rcon_host"], srv["rcon_pass"], port=srv["rcon_port"], timeout=timeout) as mcr:
+        save_res = mcr.command("save-all")
+        try:
+            stop_res = mcr.command("stop")
+        except Exception:
+            # Certains serveurs ferment immédiatement le socket RCON à la réception de stop.
+            stop_res = "signal d'arrêt transmis (connexion fermée par le serveur)"
+    return save_res, stop_res
 
 
 @app.post("/api/mc/command")
 def send_command(payload: CommandPayload):
-    return _send_command(payload.server_id, payload.command, "minecraft")
+    srv, error = _resolve_server(payload.server_id)
+    if error:
+        return error
 
+    if len(payload.command) > 1000 or "\r" in payload.command or "\n" in payload.command:
+        return {"status": "error", "message": "Commande invalide."}
 
-@app.post("/api/ark/command")
-def send_ark_command(payload: CommandPayload):
-    return _send_command(payload.server_id, payload.command, "ark")
+    try:
+        return {"status": "ok", "response": _run_rcon(srv, payload.command)}
+    except Exception as e:
+        return {"status": "error", "message": f"Échec RCON ({srv['name']}): {str(e)}"}
 
 
 CREATE_NEW_CONSOLE = 0x00000010
 
 
-def _start_ark(srv: dict, target_dir: str):
-    exec_type, target_file, work_dir = find_ark_launcher(target_dir)
-    if not exec_type:
-        return {
-            "status": "error",
-            "message": "Aucun lanceur ARK trouvé : ajoute un start_ark.bat, ou installe l'exécutable dans ShooterGame/Binaries/Win64.",
-        }
-
-    try:
-        if exec_type == "bat":
-            subprocess.Popen(
-                ["cmd.exe", "/d", "/c", target_file],
-                cwd=work_dir,
-                creationflags=CREATE_NEW_CONSOLE
-            )
-        else:
-            map_name = srv.get("map") or "TheIsland"
-            session = re.sub(r"[?&\"']", " ", srv.get("name") or "ARK").strip()[:64] or "ARK"
-            url = (
-                f"{map_name}?listen?SessionName={session}"
-                f"?Port={int(srv.get('server_port') or 7777)}"
-                f"?QueryPort={int(srv.get('query_port') or 27015)}"
-                f"?RCONEnabled=True?RCONPort={int(srv.get('rcon_port') or 27020)}"
-            )
-            subprocess.Popen(
-                [target_file, url, "-server", "-log", "-NoBattlEye"],
-                cwd=work_dir,
-                creationflags=CREATE_NEW_CONSOLE
-            )
-
-        return {
-            "status": "ok",
-            "message": f"Serveur ARK lancé : [{os.path.basename(target_file)}] dans {work_dir}"
-        }
-    except Exception as e:
-        return {"status": "error", "message": f"Erreur système : {str(e)}"}
-
-
-async def _start_server(server_id: str, game: str, requested_dir: str = ""):
+@app.post("/api/mc/start")
+async def start_server(payload: ServerStartPayload):
     global servers_db
     with _servers_lock:
         servers_db = load_servers()
 
-    srv, error = _resolve_server(server_id, game)
+    srv, error = _resolve_server(payload.server_id)
     if error:
         return error
 
@@ -1229,14 +976,11 @@ async def _start_server(server_id: str, game: str, requested_dir: str = ""):
     if not srv.get("server_dir") or not os.path.isdir(target_dir):
         return {"status": "error", "message": "Répertoire du serveur introuvable."}
 
-    if requested_dir and os.path.abspath(requested_dir) != target_dir:
+    if payload.server_dir and _norm_path(payload.server_dir) != _norm_path(target_dir):
         return {"status": "error", "message": "Dossier non autorisé : utilise le serveur enregistré."}
 
-    if server_process(target_dir, game) is not None:
+    if await asyncio.to_thread(server_process, target_dir) is not None:
         return {"status": "error", "message": f"{srv['name']} est déjà en cours d'exécution."}
-
-    if game == "ark":
-        return _start_ark(srv, target_dir)
 
     exec_type, target_file, work_dir = find_server_executable(target_dir)
     if not exec_type:
@@ -1268,35 +1012,15 @@ async def _start_server(server_id: str, game: str, requested_dir: str = ""):
         return {"status": "error", "message": f"Erreur système : {str(e)}"}
 
 
-@app.post("/api/mc/start")
-async def start_server(payload: ServerStartPayload):
-    return await _start_server(payload.server_id, "minecraft", payload.server_dir)
-
-
-@app.post("/api/ark/start")
-async def start_ark_server(payload: ServerStartPayload):
-    return await _start_server(payload.server_id, "ark", payload.server_dir)
-
-
-def _stop_server(server_id: str, game: str):
-    srv, error = _resolve_server(server_id, game)
+@app.post("/api/mc/stop")
+def stop_server(payload: ServerActionPayload):
+    srv, error = _resolve_server(payload.server_id)
     if error:
         return error
 
-    if game == "ark":
-        try:
-            res = _run_rcon(srv, "DoExit")
-            return {"status": "ok", "response": f"Arrêt demandé (DoExit) : {res}"}
-        except Exception as e:
-            return {
-                "status": "error",
-                "message": f"Échec envoi DoExit via RCON : {str(e)}",
-                "hint": "Vérifie que RCON est activé côté ARK, ou utilise l'arrêt d'urgence."
-            }
-
     try:
-        res = _run_rcon(srv, "stop")
-        return {"status": "ok", "response": f"Arrêt demandé (/stop) : {res}"}
+        _, res = _run_rcon_save_and_stop(srv)
+        return {"status": "ok", "response": f"Sauvegarde et arrêt demandés (/save-all + /stop) : {res}"}
     except Exception as e:
         return {
             "status": "error",
@@ -1305,66 +1029,41 @@ def _stop_server(server_id: str, game: str):
         }
 
 
-@app.post("/api/mc/stop")
-def stop_server(payload: ServerActionPayload):
-    return _stop_server(payload.server_id, "minecraft")
-
-
-@app.post("/api/ark/stop")
-def stop_ark_server(payload: ServerActionPayload):
-    return _stop_server(payload.server_id, "ark")
-
-
 @app.post("/api/mc/difficulty")
 def set_difficulty(payload: DifficultyPayload):
-    srv = next((s for s in servers_db if s["id"] == payload.server_id), None)
-    if not srv:
-        return {"status": "error", "message": "Serveur introuvable"}
+    srv, error = _resolve_server(payload.server_id)
+    if error:
+        return error
 
     diff = payload.difficulty.lower().strip()
     if diff not in ("peaceful", "easy", "normal", "hard"):
         return {"status": "error", "message": "Difficulté invalide."}
 
     try:
-        with MCRcon(srv["rcon_host"], srv["rcon_pass"], port=srv["rcon_port"], timeout=5) as mcr:
-            res = mcr.command(f"difficulty {diff}")
-            return {"status": "ok", "response": res}
+        res = _run_rcon(srv, f"difficulty {diff}")
+        return {"status": "ok", "response": res}
     except Exception as e:
         return {"status": "error", "message": f"Erreur RCON : {str(e)}"}
 
 
-def _panic_server(server_id: str, game: str):
-    srv, error = _resolve_server(server_id, game)
+@app.post("/api/mc/panic")
+def panic_stop(payload: ServerActionPayload):
+    srv, error = _resolve_server(payload.server_id)
     if error:
         return error
 
     try:
-        if game == "ark":
-            _run_rcon(srv, "SaveWorld")
-            res = _run_rcon(srv, "DoExit")
-        else:
-            _run_rcon(srv, "save-all")
-            res = _run_rcon(srv, "stop")
+        _, res = _run_rcon_save_and_stop(srv)
         return {"status": "ok", "response": f"Arrêt d'urgence exécuté : {res}"}
     except Exception as e:
         target_dir = srv.get("server_dir") or ""
-        if target_dir and os.path.isdir(target_dir) and server_process(target_dir, game) is not None:
+        if target_dir and os.path.isdir(target_dir) and server_process(target_dir) is not None:
             kill_server_processes(target_dir)
             return {
                 "status": "ok",
                 "response": f"RCON indisponible ({str(e)}), process du serveur tué de force."
             }
         return {"status": "error", "message": f"Erreur panic : {str(e)}"}
-
-
-@app.post("/api/mc/panic")
-def panic_stop(payload: ServerActionPayload):
-    return _panic_server(payload.server_id, "minecraft")
-
-
-@app.post("/api/ark/panic")
-def panic_stop_ark(payload: ServerActionPayload):
-    return _panic_server(payload.server_id, "ark")
 
 
 # --- 5. EXECUTION DE SCRIPTS TOOLBOX ---
@@ -1455,10 +1154,18 @@ async def run_script(payload: ScriptPayload):
         return {"status": "error", "message": f"Total des arguments trop long (maximum {SCRIPT_MAX_TOTAL_ARGS_LENGTH} caractères)."}
 
     script_path = os.path.join(config.SCRIPTS_DIR, raw_name)
-    if not os.path.isfile(script_path):
+    if not os.path.isfile(script_path) or not is_within(script_path, config.SCRIPTS_DIR):
         return {"status": "error", "message": f"Script {raw_name} introuvable."}
 
-    python_bin = sys.executable if not getattr(sys, "frozen", False) else "python"
+    if not getattr(sys, "frozen", False):
+        python_bin = sys.executable
+    else:
+        python_bin = shutil.which("python") or shutil.which("py")
+        if not python_bin:
+            return {
+                "status": "error",
+                "message": "Aucun interpréteur Python trouvé dans le PATH. Installe Python 3 pour exécuter les scripts Toolbox.",
+            }
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -1471,7 +1178,8 @@ async def run_script(payload: ScriptPayload):
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception as exc:
         return {"status": "error", "message": f"Erreur système: {exc}"}
@@ -1578,19 +1286,21 @@ def list_directories():
     ):
         add("panel", os.path.join(config.BASE_DIR, folder), label, "system")
 
-    for srv in servers_db:
+    with _servers_lock:
+        servers_snapshot = [dict(s) for s in servers_db]
+
+    for srv in servers_snapshot:
         server_dir = srv.get("server_dir") or ""
         if not server_dir or not os.path.isdir(server_dir):
             continue
         name = srv.get("name") or srv.get("id") or os.path.basename(server_dir)
-        game = srv.get("game", "minecraft")
         world = os.path.join(server_dir, "world")
-        has_world = game == "minecraft" and os.path.isdir(world)
+        has_world = os.path.isdir(world)
         if has_world:
             add("worlds", world, f"{name} — monde", "world",
-                game=game, server_id=srv.get("id", ""), has_world=True)
+                server_id=srv.get("id", ""), has_world=True)
         add("servers", server_dir, f"{name} — serveur", "server",
-            game=game, server_id=srv.get("id", ""), has_world=has_world)
+            server_id=srv.get("id", ""), has_world=has_world)
 
     # Dossiers créés dans servers/ mais pas encore enregistrés dans servers.json.
     if os.path.isdir(SERVERS_DIR):
@@ -1600,6 +1310,8 @@ def list_directories():
             entries = []
         for entry in entries:
             if not entry.is_dir():
+                continue
+            if os.path.exists(os.path.join(entry.path, UNREGISTERED_MARKER)):
                 continue
             world = os.path.join(entry.path, "world")
             has_world = os.path.isdir(world)
@@ -1660,6 +1372,7 @@ def export_folder_listing(target_dir: str = "."):
 
     try:
         for root, dirs, files in os.walk(resolved_path):
+            dirs.sort(key=str.lower)
             rel_root = os.path.relpath(root, resolved_path)
             depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
             indent = "    " * depth
@@ -1703,7 +1416,8 @@ def export_folder_listing(target_dir: str = "."):
         lines.append("\n[Erreur : Accès refusé à certains sous-dossiers]")
 
     content = "\n".join(lines)
-    filename = f"inventaire_{folder_name}.txt"
+    safe_folder = re.sub(r"[^A-Za-z0-9._\-]", "_", folder_name).strip("._-") or "racine"
+    filename = f"inventaire_{safe_folder}.txt"
 
     return PlainTextResponse(
         content,
@@ -1722,6 +1436,11 @@ async def _watch_client_close(websocket: WebSocket):
         return
 
 
+def _snapshot_servers():
+    with _servers_lock:
+        return [dict(s) for s in servers_db]
+
+
 @app.websocket("/ws/telemetry")
 async def ws_telemetry(websocket: WebSocket, server_id: str = ""):
     if not ws_authorized(websocket):
@@ -1731,15 +1450,15 @@ async def ws_telemetry(websocket: WebSocket, server_id: str = ""):
     await websocket.accept()
     watcher = asyncio.create_task(_watch_client_close(websocket))
     mc_proc = None
+    tracked_procs = {}
     cpu_cores = psutil.cpu_count() or 1
+    scan_tick = 0
 
     server_dir = ""
-    game = "minecraft"
     if server_id:
-        srv = next((s for s in servers_db if s["id"] == server_id), None)
+        srv = next((s for s in _snapshot_servers() if s["id"] == server_id), None)
         if srv:
             server_dir = srv.get("server_dir") or ""
-            game = srv.get("game", "minecraft")
 
     try:
         while not watcher.done():
@@ -1749,38 +1468,90 @@ async def ws_telemetry(websocket: WebSocket, server_id: str = ""):
             mc_ram_mb = 0.0
             mc_cpu_percent = 0.0
             mc_running = False
+            running_count = 0
 
-            if mc_proc is not None:
-                try:
-                    if not mc_proc.is_running() or mc_proc.status() == psutil.STATUS_ZOMBIE:
+            if server_id:
+                if not server_dir and scan_tick % 3 == 0:
+                    srv = next((s for s in _snapshot_servers() if s["id"] == server_id), None)
+                    if srv:
+                        server_dir = srv.get("server_dir") or ""
+
+                if mc_proc is not None:
+                    try:
+                        if not mc_proc.is_running() or mc_proc.status() == psutil.STATUS_ZOMBIE:
+                            mc_proc = None
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
                         mc_proc = None
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    mc_proc = None
 
-            if mc_proc is None and server_dir:
-                mc_proc = server_process(server_dir, game)
+                if mc_proc is None and server_dir and scan_tick % 2 == 0:
+                    mc_proc = await asyncio.to_thread(server_process, server_dir)
+                    if mc_proc is not None:
+                        try:
+                            mc_proc.cpu_percent(interval=None)
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            mc_proc = None
 
-            if mc_proc is not None:
-                try:
+                if mc_proc is not None:
+                    try:
+                        mc_running = True
+                        running_count = 1
+                        mc_ram_mb = round(mc_proc.memory_info().rss / (1024 * 1024), 1)
+                        raw_mc_cpu = mc_proc.cpu_percent(interval=None)
+                        mc_cpu_percent = round(raw_mc_cpu / cpu_cores, 1)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        mc_proc = None
+                        mc_running = False
+                        running_count = 0
+            else:
+                # Mode global (Dashboard) : agrège tous les serveurs Minecraft actifs.
+                if scan_tick % 3 == 0:
+                    snapshot = _snapshot_servers()
+                    scanned = await asyncio.to_thread(scan_server_processes)
+                    active_pids = set()
+                    for srv in snapshot:
+                        proc = server_process(srv.get("server_dir") or "", scanned)
+                        if proc is not None:
+                            active_pids.add(proc.pid)
+                            if proc.pid not in tracked_procs:
+                                try:
+                                    proc.cpu_percent(interval=None)
+                                    tracked_procs[proc.pid] = proc
+                                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                                    pass
+                    for pid in list(tracked_procs.keys()):
+                        if pid not in active_pids:
+                            tracked_procs.pop(pid, None)
+
+                total_ram_bytes = 0
+                total_cpu_raw = 0.0
+                for pid, proc in list(tracked_procs.items()):
+                    try:
+                        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                            tracked_procs.pop(pid, None)
+                            continue
+                        total_ram_bytes += proc.memory_info().rss
+                        total_cpu_raw += proc.cpu_percent(interval=None)
+                        running_count += 1
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        tracked_procs.pop(pid, None)
+
+                if running_count > 0:
                     mc_running = True
-                    mc_ram_mb = round(mc_proc.memory_info().rss / (1024 * 1024), 1)
-                    raw_mc_cpu = mc_proc.cpu_percent(interval=None)
-                    mc_cpu_percent = round(raw_mc_cpu / cpu_cores, 1)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    mc_proc = None
-                    mc_running = False
+                    mc_ram_mb = round(total_ram_bytes / (1024 * 1024), 1)
+                    mc_cpu_percent = round(total_cpu_raw / cpu_cores, 1)
 
+            scan_tick += 1
             await websocket.send_json({
                 "type": "telemetry",
                 "server_id": server_id,
-                "game": game,
                 "cpu": machine_cpu,
                 "mc_cpu": mc_cpu_percent,
                 "ram_total_percent": ram.percent,
                 "ram_used_gb": round(ram.used / (1024**3), 2),
                 "ram_total_gb": round(ram.total / (1024**3), 2),
                 "mc_ram_mb": mc_ram_mb,
-                "mc_running": mc_running
+                "mc_running": mc_running,
+                "running_count": running_count,
             })
             await asyncio.sleep(1)
     except WebSocketDisconnect:
@@ -1806,20 +1577,27 @@ async def ws_logs(websocket: WebSocket, server_id: str = ""):
     if server_id:
         active_log_sockets.setdefault(server_id, set()).add(websocket)
 
-    srv = next((s for s in servers_db if s["id"] == server_id), None)
-    target_log = None
-    if srv and srv.get("server_dir"):
-        candidates = server_log_paths(srv)
-        target_log = next((p for p in candidates if os.path.exists(p)), candidates[0])
+    srv = next((s for s in _snapshot_servers() if s["id"] == server_id), None)
+    candidates = server_log_paths(srv) if (srv and srv.get("server_dir")) else []
 
     watcher = asyncio.create_task(_watch_client_close(websocket))
     handle = None
+    opened_path = None
     opened_inode = None
     waiting_announced = False
 
     try:
         while not watcher.done():
-            if not target_log or not os.path.exists(target_log):
+            target_log = next((p for p in candidates if os.path.exists(p)), None)
+            if not target_log:
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                    handle = None
+                    opened_path = None
+                    opened_inode = None
                 if not waiting_announced:
                     await websocket.send_json(
                         {"type": "log", "line": "[GOAT] En attente du fichier de log du serveur..."}
@@ -1834,29 +1612,45 @@ async def ws_logs(websocket: WebSocket, server_id: str = ""):
                 )
                 waiting_announced = False
 
-            stat_info = os.stat(target_log)
+            try:
+                stat_info = os.stat(target_log)
+            except OSError:
+                await asyncio.sleep(0.5)
+                continue
+
             inode = getattr(stat_info, "st_ino", None)
+            switched_path = opened_path is not None and opened_path != target_log
             rotated = handle is not None and inode and opened_inode and inode != opened_inode
 
-            if handle is None or rotated or stat_info.st_size < handle.tell():
+            if handle is None or switched_path or rotated or stat_info.st_size < handle.tell():
                 if handle is not None:
-                    handle.close()
-                handle = open(target_log, "r", encoding="utf-8", errors="ignore")
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                try:
+                    handle = open(target_log, "rb")
+                except OSError:
+                    handle = None
+                    await asyncio.sleep(0.5)
+                    continue
+                opened_path = target_log
                 opened_inode = inode
                 size = stat_info.st_size
                 back = min(size, 64 * 1024)
-                if back:
+                if size > back:
                     handle.seek(size - back)
                     handle.readline()
-                tail = handle.read().splitlines()
-                for line in tail[-30:]:
+                raw_tail = handle.read().decode("utf-8", errors="replace").splitlines()
+                for line in raw_tail[-30:]:
                     if line.strip():
                         await websocket.send_json({"type": "log", "line": line.rstrip()})
                 continue
 
-            line = handle.readline()
-            if line:
-                await websocket.send_json({"type": "log", "line": line.rstrip()})
+            raw_line = handle.readline()
+            if raw_line:
+                decoded = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                await websocket.send_json({"type": "log", "line": decoded})
                 continue
 
             await asyncio.sleep(0.25)
@@ -1868,7 +1662,10 @@ async def ws_logs(websocket: WebSocket, server_id: str = ""):
     finally:
         watcher.cancel()
         if handle is not None:
-            handle.close()
+            try:
+                handle.close()
+            except OSError:
+                pass
         sockets = active_log_sockets.get(server_id)
         if sockets is not None:
             sockets.discard(websocket)
@@ -1885,11 +1682,6 @@ def get_dashboard():
 @app.get("/minecraft.html")
 def get_minecraft():
     return FileResponse(os.path.join(config.PUBLIC_DIR, "minecraft.html"))
-
-
-@app.get("/ark.html")
-def get_ark():
-    return FileResponse(os.path.join(config.PUBLIC_DIR, "ark.html"))
 
 
 @app.get("/toolbox.html")

@@ -23,11 +23,15 @@
             <span class="font-mono font-bold text-lg tracking-wider text-slate-100">GOAT<span class="text-emerald-500">//</span>DOCS</span>
             <span class="text-xs bg-amber-950/70 text-amber-300 px-2 py-0.5 rounded border border-amber-800/60 font-mono font-bold tracking-wide">PRE-ALPHA</span>
         </div>
-        <div class="flex items-center space-x-4 text-xs font-mono">
+        <div class="flex items-center space-x-3 text-xs font-mono">
             <a href="/" class="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1.5 rounded border border-slate-700 font-bold transition-all flex items-center space-x-1.5">
                 <i class="fa-solid fa-arrow-left"></i>
                 <span>Retour au Panel</span>
             </a>
+            <button onclick="logout()" title="Se déconnecter" class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-3 py-1.5 rounded font-bold flex items-center space-x-1.5 transition-all">
+                <i class="fa-solid fa-right-from-bracket"></i>
+                <span>QUITTER</span>
+            </button>
         </div>
     </header>
 
@@ -40,10 +44,6 @@
         <a href="/minecraft.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
             <i class="fa-solid fa-cube text-emerald-400"></i>
             <span>MINECRAFT</span>
-        </a>
-        <a href="/ark.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-            <i class="fa-solid fa-dragon text-amber-400"></i>
-            <span>ARK</span>
         </a>
         <a href="/dashboard.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
             <i class="fa-solid fa-chart-line"></i>
@@ -406,5 +406,11 @@
         Genius Open Admin Tool (GOAT) — Centre de Documentation & Guide de Prise en Main
     </footer>
 
+    <script>
+        async function logout() {
+            try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (e) {}
+            window.location.replace('/login.html');
+        }
+    </script>
 </body>
 </html>

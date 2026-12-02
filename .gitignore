@@ -14,7 +14,6 @@ __pycache__/
 build/
 dist/
 Output/
-tools/steamcmd/
 *.manifest
 *.spec.bak
 

@@ -23,9 +23,12 @@
             <span class="text-xs bg-amber-950/70 text-amber-300 px-2 py-0.5 rounded border border-amber-800/60 font-mono font-bold tracking-wide">PRE-ALPHA</span>
         </div>
         <div class="flex items-center space-x-4 text-xs font-mono">
+            <select id="server-filter" onchange="selectMetricsTarget(this.value)" class="bg-[#060911] border border-slate-700 text-slate-200 rounded px-2.5 py-1.5 font-mono text-xs focus:outline-none focus:border-cyan-500 cursor-pointer">
+                <option value="">Tous les serveurs actifs</option>
+            </select>
             <div class="flex items-center space-x-2">
                 <span id="badge-mc" class="h-2 w-2 rounded-full bg-red-500"></span>
-                <span>MINECRAFT: <span id="txt-mc" class="text-red-400 font-bold">OFFLINE</span></span>
+                <span>SERVEURS: <span id="txt-mc" class="text-red-400 font-bold">OFFLINE</span></span>
             </div>
             <button onclick="logout()" title="Se déconnecter" class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 px-3 py-1.5 rounded font-bold flex items-center space-x-2 transition-all">
                 <i class="fa-solid fa-right-from-bracket"></i>
@@ -43,10 +46,6 @@
         <a href="/minecraft.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
             <i class="fa-solid fa-cube text-emerald-400"></i>
             <span>MINECRAFT</span>
-        </a>
-        <a href="/ark.html" class="py-3 px-4 border-b-2 border-transparent text-slate-400 hover:text-slate-200 flex items-center space-x-2">
-            <i class="fa-solid fa-dragon text-amber-400"></i>
-            <span>ARK</span>
         </a>
         <a href="/dashboard.html" class="py-3 px-4 border-b-2 border-cyan-500 text-cyan-400 font-bold flex items-center space-x-2">
             <i class="fa-solid fa-chart-line"></i>
@@ -80,8 +79,8 @@
 
             <div class="bg-[#0f172a] border border-slate-800 rounded-lg p-4 space-y-2">
                 <div class="text-slate-400 flex items-center justify-between">
-                    <span>CPU MINECRAFT (JVM)</span>
-                    <i class="fa-solid fa-cube text-emerald-400"></i>
+                    <span id="label-cpu-srv">CPU SERVEUR(S)</span>
+                    <i class="fa-solid fa-server text-emerald-400"></i>
                 </div>
                 <div class="text-2xl font-bold text-emerald-400" id="val-cpu-mc">0 %</div>
                 <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
@@ -102,7 +101,7 @@
 
             <div class="bg-[#0f172a] border border-slate-800 rounded-lg p-4 space-y-2">
                 <div class="text-slate-400 flex items-center justify-between">
-                    <span>RAM MINECRAFT (JVM)</span>
+                    <span id="label-ram-srv">RAM SERVEUR(S)</span>
                     <i class="fa-solid fa-gauge-high text-cyan-400"></i>
                 </div>
                 <div class="text-2xl font-bold text-cyan-400" id="val-ram-mc">0 Mo</div>
@@ -125,7 +124,7 @@
             <div class="bg-[#0f172a] border border-slate-800 rounded-lg p-5 flex flex-col">
                 <div class="font-mono text-xs font-bold text-slate-200 mb-4 flex items-center space-x-2">
                     <i class="fa-solid fa-chart-area text-purple-400"></i>
-                    <span>MÉMOIRE VIVE ALLOUÉE (GO / MO)</span>
+                    <span>MÉMOIRE VIVE HÔTE (%) - HISTORIQUE</span>
                 </div>
                 <div class="flex-1 min-h-[260px]">
                     <canvas id="chart-ram"></canvas>
@@ -170,7 +169,7 @@
                         tension: 0.3
                     },
                     {
-                        label: 'Minecraft (%)',
+                        label: 'Serveur(s) (%)',
                         borderColor: '#10b981',
                         backgroundColor: 'rgba(16, 185, 129, 0.1)',
                         data: Array(maxPoints).fill(0),
@@ -216,45 +215,129 @@
             }
         });
 
-        const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const telemWs = new WebSocket(`${wsProtocol}//${window.location.host}/ws/telemetry`);
+        let selectedServerId = localStorage.getItem('goat_metrics_server') || '';
+        let telemWs = null;
+        let reconnectTimer = null;
 
-        telemWs.onmessage = (event) => {
-            const data = JSON.parse(event.data);
+        function resetCharts() {
+            chartCpu.data.datasets[0].data = Array(maxPoints).fill(0);
+            chartCpu.data.datasets[1].data = Array(maxPoints).fill(0);
+            chartCpu.update('none');
+            chartRam.data.datasets[0].data = Array(maxPoints).fill(0);
+            chartRam.update('none');
+        }
 
-            document.getElementById('val-cpu-machine').textContent = `${data.cpu} %`;
-            document.getElementById('bar-cpu-machine').style.width = `${data.cpu}%`;
+        async function loadServersFilter() {
+            const select = document.getElementById('server-filter');
+            try {
+                const mcRes = await fetch('/api/mc/servers');
+                const mcList = mcRes.ok ? await mcRes.json() : [];
 
-            document.getElementById('val-cpu-mc').textContent = `${data.mc_cpu} %`;
-            document.getElementById('bar-cpu-mc').style.width = `${Math.min(data.mc_cpu, 100)}%`;
+                select.innerHTML = '<option value="">Tous les serveurs actifs</option>';
+                const allIds = new Set(['']);
 
-            document.getElementById('val-ram-machine').textContent = `${data.ram_used_gb} / ${data.ram_total_gb} Go`;
-            document.getElementById('bar-ram-machine').style.width = `${data.ram_total_percent}%`;
+                (Array.isArray(mcList) ? mcList : []).forEach(srv => {
+                    const opt = document.createElement('option');
+                    opt.value = srv.id;
+                    opt.textContent = srv.name + (srv.status === 'online' ? ' (ONLINE)' : '');
+                    select.appendChild(opt);
+                    allIds.add(srv.id);
+                });
 
-            document.getElementById('val-ram-mc').textContent = `${data.mc_ram_mb} Mo`;
+                if (!allIds.has(selectedServerId)) {
+                    selectedServerId = '';
+                    localStorage.removeItem('goat_metrics_server');
+                }
+                select.value = selectedServerId;
+            } catch (err) {
+                console.error('Erreur chargement filtre serveurs:', err);
+            }
+            connectTelemetryWs();
+        }
 
-            const mcBadge = document.getElementById('badge-mc');
-            const mcTxt = document.getElementById('txt-mc');
-            if (data.mc_running) {
-                mcBadge.className = "h-2 w-2 rounded-full bg-emerald-500";
-                mcTxt.textContent = "ONLINE";
-                mcTxt.className = "text-emerald-400 font-bold";
+        function selectMetricsTarget(serverId) {
+            selectedServerId = serverId || '';
+            if (selectedServerId) {
+                localStorage.setItem('goat_metrics_server', selectedServerId);
             } else {
-                mcBadge.className = "h-2 w-2 rounded-full bg-red-500";
-                mcTxt.textContent = "OFFLINE";
-                mcTxt.className = "text-red-400 font-bold";
+                localStorage.removeItem('goat_metrics_server');
+            }
+            resetCharts();
+            connectTelemetryWs();
+        }
+
+        function connectTelemetryWs() {
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+            if (telemWs) {
+                telemWs.onmessage = null;
+                telemWs.onclose = null;
+                telemWs.close();
+                telemWs = null;
             }
 
-            chartCpu.data.datasets[0].data.shift();
-            chartCpu.data.datasets[0].data.push(data.cpu);
-            chartCpu.data.datasets[1].data.shift();
-            chartCpu.data.datasets[1].data.push(data.mc_cpu);
-            chartCpu.update('none');
+            const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const query = selectedServerId ? `?server_id=${encodeURIComponent(selectedServerId)}` : '';
+            const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/telemetry${query}`);
+            telemWs = socket;
 
-            chartRam.data.datasets[0].data.shift();
-            chartRam.data.datasets[0].data.push(data.ram_total_percent);
-            chartRam.update('none');
-        };
+            socket.onmessage = (event) => {
+                if (telemWs !== socket) return;
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (e) {
+                    return;
+                }
+
+                document.getElementById('val-cpu-machine').textContent = `${data.cpu} %`;
+                document.getElementById('bar-cpu-machine').style.width = `${Math.min(data.cpu || 0, 100)}%`;
+
+                document.getElementById('val-cpu-mc').textContent = `${data.mc_cpu} %`;
+                document.getElementById('bar-cpu-mc').style.width = `${Math.min(data.mc_cpu || 0, 100)}%`;
+
+                document.getElementById('val-ram-machine').textContent = `${data.ram_used_gb} / ${data.ram_total_gb} Go`;
+                document.getElementById('bar-ram-machine').style.width = `${Math.min(data.ram_total_percent || 0, 100)}%`;
+
+                document.getElementById('val-ram-mc').textContent = `${data.mc_ram_mb} Mo`;
+
+                const mcBadge = document.getElementById('badge-mc');
+                const mcTxt = document.getElementById('txt-mc');
+                if (data.mc_running) {
+                    const countSuffix = !selectedServerId && data.running_count > 1 ? ` (${data.running_count})` : '';
+                    mcBadge.className = "h-2 w-2 rounded-full bg-emerald-500";
+                    mcTxt.textContent = "ONLINE" + countSuffix;
+                    mcTxt.className = "text-emerald-400 font-bold";
+                } else {
+                    mcBadge.className = "h-2 w-2 rounded-full bg-red-500";
+                    mcTxt.textContent = "OFFLINE";
+                    mcTxt.className = "text-red-400 font-bold";
+                }
+
+                chartCpu.data.datasets[0].data.shift();
+                chartCpu.data.datasets[0].data.push(data.cpu || 0);
+                chartCpu.data.datasets[1].data.shift();
+                chartCpu.data.datasets[1].data.push(data.mc_cpu || 0);
+                chartCpu.update('none');
+
+                chartRam.data.datasets[0].data.shift();
+                chartRam.data.datasets[0].data.push(data.ram_total_percent || 0);
+                chartRam.update('none');
+            };
+
+            socket.onclose = (event) => {
+                if (telemWs !== socket) return;
+                if (event.code === 1008) {
+                    window.location.replace('/login.html?next=' + encodeURIComponent(window.location.pathname));
+                    return;
+                }
+                reconnectTimer = setTimeout(connectTelemetryWs, 3000);
+            };
+        }
+
+        window.addEventListener('DOMContentLoaded', loadServersFilter);
     </script>
 </body>
 </html>
